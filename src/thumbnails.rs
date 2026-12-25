@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
-const MAX_CACHED_TEXTURES: usize = 150;
+const MAX_CACHED_TEXTURES: usize = 80;
 const MAX_THUMB_W: u32 = 360;
 const MAX_THUMB_H: u32 = 202;
 

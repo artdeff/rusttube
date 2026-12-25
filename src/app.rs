@@ -1,4 +1,4 @@
-use eframe::egui::{self, CornerRadius, Frame, Margin, RichText};
+use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 use eframe::glow;
 use reqwest::Client;
 use std::collections::HashSet;
@@ -6,7 +6,11 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-use crate::models::{AppRoute, QualityPreset, SponsorSegment, StreamInfo, VideoDetails, VideoItem};
+use crate::auth::{self, GoogleAuth};
+use crate::models::{
+    AppRoute, QualityPreset, SponsorSegment, StreamInfo, VideoDetails, VideoItem, VideoPage,
+    HOME_CATEGORIES,
+};
 use crate::player::VideoPlayer;
 use crate::sponsorblock;
 use crate::storage::Storage;
@@ -18,19 +22,25 @@ use crate::ui::subscriptions::show_subscriptions_page;
 use crate::ui::theme;
 use crate::ui::topbar::show_topbar;
 use crate::ui::video_grid::show_video_grid;
-use crate::ui::watch::{show_watch_page, WatchViewState};
-use crate::ui::{process_ram_mb, UiAction};
+use crate::ui::watch::{show_mini_player, show_watch_page, WatchViewState};
+use crate::ui::{draw_pill_button, process_ram_mb, UiAction};
 use crate::youtube;
 
 enum AsyncEvent {
-    HomeLoaded(Result<Vec<VideoItem>, String>),
+    HomeLoaded {
+        category_idx: usize,
+        append: bool,
+        result: Result<VideoPage, String>,
+    },
     SearchLoaded {
         query: String,
-        result: Result<Vec<VideoItem>, String>,
+        append: bool,
+        result: Result<VideoPage, String>,
     },
     ChannelVideosLoaded {
         channel_id: String,
-        result: Result<Vec<VideoItem>, String>,
+        append: bool,
+        result: Result<VideoPage, String>,
     },
     SubscriptionsFeedLoaded(Vec<VideoItem>),
     ChannelResolved(Result<(String, String), String>),
@@ -49,6 +59,8 @@ enum AsyncEvent {
         result: Result<Vec<SponsorSegment>, String>,
     },
     YtdlpVersionChecked(Result<String, String>),
+    GoogleLoginCompleted(Result<(String, String), String>),
+    GoogleSubscriptionsSynced(Result<Vec<(String, String)>, String>),
 }
 
 pub struct RustTubeApp {
@@ -57,6 +69,7 @@ pub struct RustTubeApp {
     event_tx: mpsc::Sender<AsyncEvent>,
     event_rx: mpsc::Receiver<AsyncEvent>,
     storage: Storage,
+    auth: GoogleAuth,
     player: VideoPlayer,
     thumbnails: ThumbnailCache,
 
@@ -65,16 +78,23 @@ pub struct RustTubeApp {
     search_query: String,
     focus_search_requested: bool,
 
+    home_category_idx: usize,
     home_videos: Vec<VideoItem>,
+    home_continuation: Option<String>,
     home_loading: bool,
+    home_loading_more: bool,
     home_error: Option<String>,
 
     search_videos: Vec<VideoItem>,
+    search_continuation: Option<String>,
     search_loading: bool,
+    search_loading_more: bool,
     search_error: Option<String>,
 
     channel_videos: Vec<VideoItem>,
+    channel_continuation: Option<String>,
     channel_loading: bool,
+    channel_loading_more: bool,
     channel_error: Option<String>,
 
     subs_feed: Vec<VideoItem>,
@@ -83,6 +103,10 @@ pub struct RustTubeApp {
     subs_filter_channel_id: Option<String>,
 
     history_filter: String,
+
+    login_modal_open: bool,
+    login_busy: bool,
+    login_status: Option<String>,
 
     watch: WatchViewState,
     stream_generation: u64,
@@ -99,12 +123,14 @@ pub struct RustTubeApp {
 
 impl RustTubeApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::configure_fonts(&cc.egui_ctx);
         theme::apply_youtube_dark_theme(&cc.egui_ctx);
 
         let rt = Runtime::new().expect("Impossible de créer le runtime Tokio");
         let http = youtube::build_http_client();
         let (event_tx, event_rx) = mpsc::channel(64);
         let storage = Storage::load();
+        let auth = GoogleAuth::load(&storage.data_dir);
 
         let custom_lib = if storage.settings.libmpv_path.trim().is_empty() {
             None
@@ -128,26 +154,37 @@ impl RustTubeApp {
             event_tx,
             event_rx,
             storage,
+            auth,
             player,
             thumbnails,
             route: AppRoute::Home,
             sidebar_open: true,
             search_query: String::new(),
             focus_search_requested: false,
+            home_category_idx: 0,
             home_videos: Vec::new(),
+            home_continuation: None,
             home_loading: false,
+            home_loading_more: false,
             home_error: None,
             search_videos: Vec::new(),
+            search_continuation: None,
             search_loading: false,
+            search_loading_more: false,
             search_error: None,
             channel_videos: Vec::new(),
+            channel_continuation: None,
             channel_loading: false,
+            channel_loading_more: false,
             channel_error: None,
             subs_feed: Vec::new(),
             subs_loading: false,
             subs_channel_input: String::new(),
             subs_filter_channel_id: None,
             history_filter: String::new(),
+            login_modal_open: false,
+            login_busy: false,
+            login_status: None,
             watch,
             stream_generation: 0,
             skipped_segments: HashSet::new(),
@@ -159,7 +196,10 @@ impl RustTubeApp {
             ram_mb_cached: process_ram_mb().unwrap_or(0.0),
         };
 
-        app.load_home();
+        if app.auth.is_logged_in() {
+            app.refresh_account_info();
+        }
+        app.load_home(false);
         app.check_ytdlp_version();
         if !app.storage.subscriptions.is_empty() {
             app.refresh_subscriptions();
@@ -171,54 +211,159 @@ impl RustTubeApp {
         self.status_banner = Some((msg.into(), Instant::now()));
     }
 
-    fn load_home(&mut self) {
-        self.home_loading = true;
-        self.home_error = None;
+    fn refresh_account_info(&self) {
         let client = self.http.clone();
-        let ytdlp = self.storage.settings.ytdlp_path.clone();
+        let auth = self.auth.clone();
         let tx = self.event_tx.clone();
         self.rt.spawn(async move {
-            let res = youtube::fetch_home_videos(&client, &ytdlp)
+            let res = auth::fetch_account_info(&client, &auth)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(AsyncEvent::HomeLoaded(res)).await;
+            let _ = tx.send(AsyncEvent::GoogleLoginCompleted(res)).await;
         });
     }
 
-    fn run_search(&mut self, query: String) {
-        self.route = AppRoute::Search(query.clone());
-        self.search_loading = true;
-        self.search_error = None;
-        self.search_videos.clear();
-        let client = self.http.clone();
-        let ytdlp = self.storage.settings.ytdlp_path.clone();
-        let tx = self.event_tx.clone();
-        self.rt.spawn(async move {
-            let res = youtube::search_videos(&client, &query, &ytdlp)
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(AsyncEvent::SearchLoaded { query, result: res }).await;
-        });
-    }
-
-    fn open_channel(&mut self, channel_id: String, channel_name: String) {
-        self.route = AppRoute::Channel {
-            id: channel_id.clone(),
-            name: channel_name,
+    fn load_home(&mut self, append: bool) {
+        let continuation = if append {
+            match self.home_continuation.clone() {
+                Some(tok) => Some(tok),
+                None => return,
+            }
+        } else {
+            self.home_videos.clear();
+            self.home_continuation = None;
+            None
         };
-        self.channel_loading = true;
-        self.channel_error = None;
-        self.channel_videos.clear();
+
+        if append {
+            self.home_loading_more = true;
+        } else {
+            self.home_loading = true;
+            self.home_error = None;
+        }
+
+        let category_idx = self.home_category_idx;
         let client = self.http.clone();
+        let auth = if self.auth.is_logged_in() {
+            Some(self.auth.clone())
+        } else {
+            None
+        };
         let ytdlp = self.storage.settings.ytdlp_path.clone();
         let tx = self.event_tx.clone();
         self.rt.spawn(async move {
-            let res = youtube::fetch_channel_videos(&client, &channel_id, &ytdlp)
-                .await
-                .map_err(|e| e.to_string());
+            let res = youtube::fetch_home_page(
+                &client,
+                auth.as_ref(),
+                category_idx,
+                continuation.as_deref(),
+                &ytdlp,
+            )
+            .await
+            .map_err(|e| e.to_string());
+            let _ = tx
+                .send(AsyncEvent::HomeLoaded {
+                    category_idx,
+                    append,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    fn run_search(&mut self, query: String, append: bool) {
+        let continuation = if append {
+            match self.search_continuation.clone() {
+                Some(tok) => Some(tok),
+                None => return,
+            }
+        } else {
+            self.route = AppRoute::Search(query.clone());
+            self.search_videos.clear();
+            self.search_continuation = None;
+            None
+        };
+
+        if append {
+            self.search_loading_more = true;
+        } else {
+            self.search_loading = true;
+            self.search_error = None;
+        }
+
+        let client = self.http.clone();
+        let auth = if self.auth.is_logged_in() {
+            Some(self.auth.clone())
+        } else {
+            None
+        };
+        let ytdlp = self.storage.settings.ytdlp_path.clone();
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let res = youtube::search_videos_page(
+                &client,
+                auth.as_ref(),
+                &query,
+                continuation.as_deref(),
+                &ytdlp,
+            )
+            .await
+            .map_err(|e| e.to_string());
+            let _ = tx
+                .send(AsyncEvent::SearchLoaded {
+                    query,
+                    append,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    fn open_channel(&mut self, channel_id: String, channel_name: String, append: bool) {
+        let continuation = if append {
+            match self.channel_continuation.clone() {
+                Some(tok) => Some(tok),
+                None => return,
+            }
+        } else {
+            self.route = AppRoute::Channel {
+                id: channel_id.clone(),
+                name: channel_name,
+            };
+            self.channel_videos.clear();
+            self.channel_continuation = None;
+            None
+        };
+
+        if append {
+            self.channel_loading_more = true;
+        } else {
+            self.channel_loading = true;
+            self.channel_error = None;
+        }
+
+        let client = self.http.clone();
+        let auth = if self.auth.is_logged_in() {
+            Some(self.auth.clone())
+        } else {
+            None
+        };
+        let ytdlp = self.storage.settings.ytdlp_path.clone();
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let res = youtube::fetch_channel_page(
+                &client,
+                auth.as_ref(),
+                &channel_id,
+                continuation.as_deref(),
+                &ytdlp,
+            )
+            .await
+            .map_err(|e| e.to_string());
             let _ = tx
                 .send(AsyncEvent::ChannelVideosLoaded {
                     channel_id,
+                    append,
                     result: res,
                 })
                 .await;
@@ -248,8 +393,49 @@ impl RustTubeApp {
         });
     }
 
+    fn login_from_browser(&mut self, browser: String) {
+        self.login_busy = true;
+        self.login_status = Some(format!("Extraction de la session depuis {browser}..."));
+        let ytdlp = self.storage.settings.ytdlp_path.clone();
+        let cookies_path = self.auth.cookies_path.clone();
+        let client = self.http.clone();
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match auth::extract_cookies_from_browser(&ytdlp, &browser, &cookies_path).await {
+                Ok(()) => {
+                    let temp_auth = GoogleAuth::load(cookies_path.parent().unwrap_or(&cookies_path));
+                    let info = auth::fetch_account_info(&client, &temp_auth)
+                        .await
+                        .unwrap_or_else(|_| ("Compte Google".to_string(), String::new()));
+                    let _ = tx.send(AsyncEvent::GoogleLoginCompleted(Ok(info))).await;
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(AsyncEvent::GoogleLoginCompleted(Err(e.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
+    fn sync_google_subscriptions(&mut self) {
+        if !self.auth.is_logged_in() {
+            self.login_modal_open = true;
+            return;
+        }
+        self.set_banner("Synchronisation des abonnements Google...");
+        let client = self.http.clone();
+        let auth = self.auth.clone();
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let res = auth::fetch_google_subscriptions(&client, &auth)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AsyncEvent::GoogleSubscriptionsSynced(res)).await;
+        });
+    }
+
     fn open_video(&mut self, video: VideoItem, quality: QualityPreset, resume_override: Option<f64>) {
-        // Sauvegarder la position de la vidéo précédente
         self.persist_current_history();
 
         let video_id = video.id.clone();
@@ -267,20 +453,22 @@ impl RustTubeApp {
         self.skipped_segments.clear();
         self.last_skipped_segment = None;
 
-        self.storage.add_or_update_history(
-            video,
-            resume_secs.unwrap_or(0.0),
-            0.0,
-        );
+        self.storage
+            .add_or_update_history(video, resume_secs.unwrap_or(0.0), 0.0);
 
         self.spawn_stream_resolve(video_id.clone(), quality, resume_secs);
 
-        // Charger détails + vidéos similaires en parallèle
+        // Charger détails + vidéos similaires (« À suivre »)
         let client = self.http.clone();
+        let auth = if self.auth.is_logged_in() {
+            Some(self.auth.clone())
+        } else {
+            None
+        };
         let tx = self.event_tx.clone();
         let vid_details = video_id.clone();
         self.rt.spawn(async move {
-            let res = youtube::fetch_video_details(&client, &vid_details)
+            let res = youtube::fetch_video_details(&client, auth.as_ref(), &vid_details)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx
@@ -291,7 +479,6 @@ impl RustTubeApp {
                 .await;
         });
 
-        // Charger segments SponsorBlock en parallèle
         if self.storage.settings.sponsorblock_enabled {
             let client = self.http.clone();
             let tx = self.event_tx.clone();
@@ -322,12 +509,19 @@ impl RustTubeApp {
         self.watch.stream_error = None;
 
         let ytdlp = self.storage.settings.ytdlp_path.clone();
-        let cookies = self.storage.settings.cookies_from_browser.clone();
+        let cookies_file = self.auth.cookies_file_arg();
+        let cookies_browser = self.storage.settings.cookies_from_browser.clone();
         let tx = self.event_tx.clone();
         self.rt.spawn(async move {
-            let res = youtube::resolve_stream(&video_id, quality, &ytdlp, cookies.as_deref())
-                .await
-                .map_err(|e| e.to_string());
+            let res = youtube::resolve_stream(
+                &video_id,
+                quality,
+                &ytdlp,
+                cookies_file.as_deref(),
+                cookies_browser.as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string());
             let _ = tx
                 .send(AsyncEvent::StreamResolved {
                     video_id,
@@ -360,40 +554,98 @@ impl RustTubeApp {
         }
     }
 
+    fn append_unique(target: &mut Vec<VideoItem>, new_items: Vec<VideoItem>) {
+        let existing: HashSet<String> = target.iter().map(|v| v.id.clone()).collect();
+        for item in new_items {
+            if !existing.contains(&item.id) && !target.iter().any(|v| v.id == item.id) {
+                target.push(item);
+            }
+        }
+    }
+
     fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
-                AsyncEvent::HomeLoaded(res) => {
+                AsyncEvent::HomeLoaded {
+                    category_idx,
+                    append,
+                    result,
+                } => {
+                    if category_idx != self.home_category_idx {
+                        continue;
+                    }
                     self.home_loading = false;
-                    match res {
-                        Ok(videos) => {
-                            self.home_videos = videos;
+                    self.home_loading_more = false;
+                    match result {
+                        Ok(page) => {
+                            if append {
+                                Self::append_unique(&mut self.home_videos, page.videos);
+                            } else {
+                                self.home_videos = page.videos;
+                            }
+                            self.home_continuation = page.continuation;
                             self.home_error = None;
                         }
-                        Err(e) => self.home_error = Some(e),
-                    }
-                }
-                AsyncEvent::SearchLoaded { query, result } => {
-                    if matches!(&self.route, AppRoute::Search(q) if q == &query) {
-                        self.search_loading = false;
-                        match result {
-                            Ok(videos) => {
-                                self.search_videos = videos;
-                                self.search_error = None;
+                        Err(e) => {
+                            if !append {
+                                self.home_error = Some(e);
+                            } else {
+                                self.set_banner(format!("Erreur chargement : {e}"));
                             }
-                            Err(e) => self.search_error = Some(e),
                         }
                     }
                 }
-                AsyncEvent::ChannelVideosLoaded { channel_id, result } => {
+                AsyncEvent::SearchLoaded {
+                    query,
+                    append,
+                    result,
+                } => {
+                    if matches!(&self.route, AppRoute::Search(q) if q == &query) {
+                        self.search_loading = false;
+                        self.search_loading_more = false;
+                        match result {
+                            Ok(page) => {
+                                if append {
+                                    Self::append_unique(&mut self.search_videos, page.videos);
+                                } else {
+                                    self.search_videos = page.videos;
+                                }
+                                self.search_continuation = page.continuation;
+                                self.search_error = None;
+                            }
+                            Err(e) => {
+                                if !append {
+                                    self.search_error = Some(e);
+                                } else {
+                                    self.set_banner(format!("Erreur chargement : {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                AsyncEvent::ChannelVideosLoaded {
+                    channel_id,
+                    append,
+                    result,
+                } => {
                     if matches!(&self.route, AppRoute::Channel { id, .. } if id == &channel_id) {
                         self.channel_loading = false;
+                        self.channel_loading_more = false;
                         match result {
-                            Ok(videos) => {
-                                self.channel_videos = videos;
+                            Ok(page) => {
+                                if append {
+                                    Self::append_unique(&mut self.channel_videos, page.videos);
+                                } else {
+                                    self.channel_videos = page.videos;
+                                }
+                                self.channel_continuation = page.continuation;
                                 self.channel_error = None;
                             }
-                            Err(e) => self.channel_error = Some(e),
+                            Err(e) => {
+                                if !append {
+                                    self.channel_error = Some(e);
+                                }
+                            }
                         }
                     }
                 }
@@ -500,13 +752,58 @@ impl RustTubeApp {
                         Err(e) => format!("Introuvable ({e})"),
                     };
                 }
+                AsyncEvent::GoogleLoginCompleted(res) => {
+                    self.login_busy = false;
+                    match res {
+                        Ok((name, handle)) => {
+                            let was_open = self.login_modal_open;
+                            self.auth.reload_from_disk();
+                            if !name.is_empty() {
+                                self.auth.account_name = Some(name);
+                            }
+                            if !handle.is_empty() {
+                                self.auth.account_handle = Some(handle);
+                            }
+                            self.login_status = None;
+                            if was_open {
+                                self.login_modal_open = false;
+                                self.set_banner(format!(
+                                    "Connecté en tant que {} !",
+                                    self.auth.display_name()
+                                ));
+                                self.load_home(false);
+                                self.sync_google_subscriptions();
+                            }
+                        }
+                        Err(e) => {
+                            if self.login_modal_open {
+                                self.login_status = Some(format!("Erreur : {e}"));
+                            }
+                        }
+                    }
+                }
+                AsyncEvent::GoogleSubscriptionsSynced(res) => match res {
+                    Ok(channels) => {
+                        let mut added = 0usize;
+                        for (id, name) in channels {
+                            if self.storage.add_subscription(id, name) {
+                                added += 1;
+                            }
+                        }
+                        self.set_banner(format!(
+                            "{added} nouvel(s) abonnement(s) Google synchronisé(s) !"
+                        ));
+                        self.refresh_subscriptions();
+                    }
+                    Err(e) => self.set_banner(format!("Échec sync abonnements : {e}")),
+                },
             }
             ctx.request_repaint();
         }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
+        if ctx.wants_keyboard_input() || self.login_modal_open {
             return;
         }
         let is_watch = matches!(self.route, AppRoute::Watch(_));
@@ -570,13 +867,16 @@ impl RustTubeApp {
                     self.exit_fullscreen_if_needed(ctx);
                     self.route = AppRoute::Home;
                     if self.home_videos.is_empty() && !self.home_loading {
-                        self.load_home();
+                        self.load_home(false);
                     }
                 }
                 UiAction::NavigateSubscriptions => {
                     self.exit_fullscreen_if_needed(ctx);
                     self.route = AppRoute::Subscriptions;
-                    if self.subs_feed.is_empty() && !self.storage.subscriptions.is_empty() && !self.subs_loading {
+                    if self.subs_feed.is_empty()
+                        && !self.storage.subscriptions.is_empty()
+                        && !self.subs_loading
+                    {
                         self.refresh_subscriptions();
                     }
                 }
@@ -590,7 +890,7 @@ impl RustTubeApp {
                 }
                 UiAction::Search(q) => {
                     self.exit_fullscreen_if_needed(ctx);
-                    self.run_search(q);
+                    self.run_search(q, false);
                 }
                 UiAction::OpenVideo { video, audio_only } => {
                     let q = if audio_only {
@@ -602,7 +902,7 @@ impl RustTubeApp {
                 }
                 UiAction::OpenChannel { id, name } => {
                     self.exit_fullscreen_if_needed(ctx);
-                    self.open_channel(id, name);
+                    self.open_channel(id, name, false);
                 }
                 UiAction::ToggleSubscribe {
                     channel_id,
@@ -723,8 +1023,244 @@ impl RustTubeApp {
                     ctx.copy_text(url);
                     self.set_banner("Lien copié dans le presse-papiers.");
                 }
+                UiAction::RestoreWatch => {
+                    if let Some(video) = &self.watch.current_video {
+                        self.route = AppRoute::Watch(video.id.clone());
+                    }
+                }
+                UiAction::CloseMiniPlayer => {
+                    self.persist_current_history();
+                    self.player.stop();
+                    self.watch.current_video = None;
+                    self.watch.details = None;
+                    self.watch.sponsor_segments.clear();
+                }
+                UiAction::OpenLoginModal => {
+                    self.login_modal_open = true;
+                    self.login_status = None;
+                }
+                UiAction::LoginFromBrowser(browser) => {
+                    self.login_from_browser(browser);
+                }
+                UiAction::LoginFromCookiesFile => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Cookies Netscape", &["txt"])
+                        .pick_file()
+                    {
+                        match auth::import_cookies_file(&path, &self.auth.cookies_path) {
+                            Ok(()) => {
+                                self.auth.reload_from_disk();
+                                self.login_status = Some("Vérification du compte...".to_string());
+                                self.login_busy = true;
+                                self.refresh_account_info();
+                            }
+                            Err(e) => {
+                                self.login_status = Some(format!("Erreur : {e}"));
+                            }
+                        }
+                    }
+                }
+                UiAction::SyncGoogleSubscriptions => {
+                    self.sync_google_subscriptions();
+                }
+                UiAction::LogoutGoogle => {
+                    self.auth.logout();
+                    self.set_banner("Déconnecté du compte Google.");
+                    self.load_home(false);
+                }
+                UiAction::LoadMoreHome => {
+                    if !self.home_loading_more {
+                        self.load_home(true);
+                    }
+                }
+                UiAction::LoadMoreSearch => {
+                    if !self.search_loading_more {
+                        if let AppRoute::Search(q) = self.route.clone() {
+                            self.run_search(q, true);
+                        }
+                    }
+                }
+                UiAction::LoadMoreChannel => {
+                    if !self.channel_loading_more {
+                        if let AppRoute::Channel { id, name } = self.route.clone() {
+                            self.open_channel(id, name, true);
+                        }
+                    }
+                }
+                UiAction::SelectHomeCategory(idx) => {
+                    if idx != self.home_category_idx {
+                        self.home_category_idx = idx;
+                        self.load_home(false);
+                    }
+                }
+                UiAction::OpenExternalUrl(url) => {
+                    let _ = webbrowser::open(&url);
+                }
             }
         }
+    }
+
+    fn show_login_modal(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        if !self.login_modal_open {
+            return;
+        }
+        let mut open = self.login_modal_open;
+        egui::Window::new("Connexion au compte Google / YouTube")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Connectez-vous pour retrouver votre accueil personnalisé, synchroniser vos abonnements Google et lire les vidéos restreintes.",
+                    )
+                    .size(13.0)
+                    .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(12.0);
+
+                ui.label(
+                    RichText::new("1. Importer la session depuis votre navigateur")
+                        .strong()
+                        .size(14.0)
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (id, label) in [
+                        ("firefox", "Firefox"),
+                        ("edge", "Edge"),
+                        ("chrome", "Chrome"),
+                        ("brave", "Brave"),
+                        ("opera", "Opera"),
+                    ] {
+                        let btn = egui::Button::new(
+                            RichText::new(label).color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_CHIP)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(16))
+                        .min_size(Vec2::new(78.0, 32.0));
+                        if ui.add_enabled(!self.login_busy, btn).clicked() {
+                            actions.push(UiAction::LoginFromBrowser(id.to_string()));
+                        }
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                ui.label(
+                    RichText::new("2. Ou importer un fichier cookies.txt (tous navigateurs)")
+                        .strong()
+                        .size(14.0)
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Utile si Chrome/Edge bloque l'accès direct (chiffrement App-Bound). Exportez vos cookies youtube.com au format Netscape via une extension comme « Get cookies.txt LOCALLY ».",
+                    )
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.login_busy,
+                            egui::Button::new(
+                                RichText::new("Importer cookies.txt")
+                                    .color(theme::BG_ROOT)
+                                    .strong(),
+                            )
+                            .fill(theme::TEXT_PRIMARY)
+                            .corner_radius(CornerRadius::same(16))
+                            .min_size(Vec2::new(160.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(UiAction::LoginFromCookiesFile);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Ouvrir YouTube")
+                                    .color(theme::YT_BLUE),
+                            )
+                            .fill(theme::BG_CHIP)
+                            .corner_radius(CornerRadius::same(16))
+                            .min_size(Vec2::new(120.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(UiAction::OpenExternalUrl(
+                            "https://www.youtube.com".to_string(),
+                        ));
+                    }
+                });
+
+                if let Some(status) = &self.login_status {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(status)
+                            .size(12.5)
+                            .color(if status.starts_with("Erreur") {
+                                egui::Color32::from_rgb(255, 110, 110)
+                            } else {
+                                theme::YT_BLUE
+                            }),
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Stockage 100 % local : {}",
+                        self.auth.cookies_path.display()
+                    ))
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+                );
+            });
+        self.login_modal_open = open;
+    }
+
+    fn show_load_more_button(
+        ui: &mut egui::Ui,
+        has_more: bool,
+        loading_more: bool,
+        action: UiAction,
+        actions: &mut Vec<UiAction>,
+    ) {
+        if !has_more {
+            return;
+        }
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            let lbl = if loading_more {
+                "Chargement de plus de vidéos..."
+            } else {
+                "Charger plus de vidéos"
+            };
+            let btn = egui::Button::new(
+                RichText::new(lbl)
+                    .size(13.5)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .fill(theme::BG_CHIP)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(18))
+            .min_size(Vec2::new(220.0, 38.0));
+            if ui.add_enabled(!loading_more, btn).clicked() {
+                actions.push(action);
+            }
+        });
+        ui.add_space(20.0);
     }
 
     fn exit_fullscreen_if_needed(&mut self, ctx: &egui::Context) {
@@ -741,7 +1277,6 @@ impl eframe::App for RustTubeApp {
         self.thumbnails.poll(ctx);
         self.handle_shortcuts(ctx);
 
-        // Actualisation périodique de l'affichage RAM (toutes les 2s)
         if self.last_ram_poll.elapsed() >= Duration::from_secs(2) {
             self.last_ram_poll = Instant::now();
             if let Some(ram) = process_ram_mb() {
@@ -795,10 +1330,16 @@ impl eframe::App for RustTubeApp {
             actions.push(UiAction::PlayNext);
         }
 
-        // Rafraîchissement fluide uniquement quand nécessaire (faible CPU au repos)
         if snapshot.has_media && !snapshot.paused {
             ctx.request_repaint_after(Duration::from_millis(120));
-        } else if self.watch.loading_stream || self.home_loading || self.search_loading || self.subs_loading {
+        } else if self.watch.loading_stream
+            || self.home_loading
+            || self.home_loading_more
+            || self.search_loading
+            || self.search_loading_more
+            || self.subs_loading
+            || self.login_busy
+        {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
 
@@ -810,6 +1351,7 @@ impl eframe::App for RustTubeApp {
                 &mut self.sidebar_open,
                 &mut self.focus_search_requested,
                 self.ram_mb_cached,
+                &self.auth,
                 &mut actions,
             );
 
@@ -834,7 +1376,6 @@ impl eframe::App for RustTubeApp {
         egui::CentralPanel::default()
             .frame(central_frame)
             .show(ctx, |ui| {
-                // Bannière de notification temporaire
                 if !self.watch.is_fullscreen {
                     if let Some((msg, at)) = &self.status_banner {
                         if at.elapsed() < Duration::from_secs(4) {
@@ -859,27 +1400,51 @@ impl eframe::App for RustTubeApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.heading(
-                                        RichText::new("Découvrir")
-                                            .size(22.0)
-                                            .strong()
-                                            .color(theme::TEXT_PRIMARY),
+                                        RichText::new(if self.auth.is_logged_in() && self.home_category_idx == 0 {
+                                            "Accueil (personnalisé)"
+                                        } else {
+                                            "Découvrir"
+                                        })
+                                        .size(22.0)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
                                     );
                                     if ui
                                         .add(
-                                            egui::Button::new("🔄")
+                                            egui::Button::new("Actualiser")
                                                 .fill(theme::BG_CHIP)
                                                 .corner_radius(CornerRadius::same(16)),
                                         )
-                                        .on_hover_text("Actualiser")
                                         .clicked()
                                     {
-                                        self.load_home();
+                                        self.load_home(false);
                                     }
                                 });
+                                ui.add_space(8.0);
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("home_categories_scroll")
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            for (idx, (label, _)) in
+                                                HOME_CATEGORIES.iter().enumerate()
+                                            {
+                                                if draw_pill_button(
+                                                    ui,
+                                                    label,
+                                                    idx == self.home_category_idx,
+                                                )
+                                                .clicked()
+                                                {
+                                                    actions
+                                                        .push(UiAction::SelectHomeCategory(idx));
+                                                }
+                                            }
+                                        });
+                                    });
                                 ui.add_space(12.0);
                                 if self.home_loading {
                                     ui.label(
-                                        RichText::new("⏳ Chargement des vidéos...")
+                                        RichText::new("Chargement des vidéos...")
                                             .color(theme::TEXT_SECONDARY),
                                     );
                                 } else if let Some(err) = &self.home_error {
@@ -889,8 +1454,10 @@ impl eframe::App for RustTubeApp {
                                     );
                                 } else if self.home_videos.is_empty() {
                                     ui.label(
-                                        RichText::new("Aucune vidéo à afficher. Essayez une recherche ci-dessus.")
-                                            .color(theme::TEXT_SECONDARY),
+                                        RichText::new(
+                                            "Aucune vidéo à afficher. Essayez une recherche ci-dessus.",
+                                        )
+                                        .color(theme::TEXT_SECONDARY),
                                     );
                                 } else {
                                     show_video_grid(
@@ -898,6 +1465,13 @@ impl eframe::App for RustTubeApp {
                                         &self.home_videos,
                                         &mut self.thumbnails,
                                         &self.storage,
+                                        &mut actions,
+                                    );
+                                    Self::show_load_more_button(
+                                        ui,
+                                        self.home_continuation.is_some(),
+                                        self.home_loading_more,
+                                        UiAction::LoadMoreHome,
                                         &mut actions,
                                     );
                                 }
@@ -916,7 +1490,7 @@ impl eframe::App for RustTubeApp {
                                 ui.add_space(12.0);
                                 if self.search_loading {
                                     ui.label(
-                                        RichText::new("⏳ Recherche en cours...")
+                                        RichText::new("Recherche en cours...")
                                             .color(theme::TEXT_SECONDARY),
                                     );
                                 } else if let Some(err) = &self.search_error {
@@ -937,6 +1511,13 @@ impl eframe::App for RustTubeApp {
                                         &self.storage,
                                         &mut actions,
                                     );
+                                    Self::show_load_more_button(
+                                        ui,
+                                        self.search_continuation.is_some(),
+                                        self.search_loading_more,
+                                        UiAction::LoadMoreSearch,
+                                        &mut actions,
+                                    );
                                 }
                             });
                     }
@@ -952,19 +1533,15 @@ impl eframe::App for RustTubeApp {
                                             .strong()
                                             .color(theme::TEXT_PRIMARY),
                                     );
-                                    let lbl = if is_sub {
-                                        "Abonné ✓"
+                                    let (lbl, bg, fg) = if is_sub {
+                                        ("Abonné ✓", theme::BG_CHIP, theme::TEXT_PRIMARY)
                                     } else {
-                                        "S'abonner"
+                                        ("S'abonner", theme::TEXT_PRIMARY, theme::BG_ROOT)
                                     };
                                     if ui
                                         .add(
-                                            egui::Button::new(lbl)
-                                                .fill(if is_sub {
-                                                    theme::BG_CHIP
-                                                } else {
-                                                    theme::TEXT_PRIMARY
-                                                })
+                                            egui::Button::new(RichText::new(lbl).color(fg).strong())
+                                                .fill(bg)
                                                 .corner_radius(CornerRadius::same(18)),
                                         )
                                         .clicked()
@@ -978,7 +1555,7 @@ impl eframe::App for RustTubeApp {
                                 ui.add_space(12.0);
                                 if self.channel_loading {
                                     ui.label(
-                                        RichText::new("⏳ Chargement des vidéos de la chaîne...")
+                                        RichText::new("Chargement des vidéos de la chaîne...")
                                             .color(theme::TEXT_SECONDARY),
                                     );
                                 } else if let Some(err) = &self.channel_error {
@@ -992,6 +1569,13 @@ impl eframe::App for RustTubeApp {
                                         &self.channel_videos,
                                         &mut self.thumbnails,
                                         &self.storage,
+                                        &mut actions,
+                                    );
+                                    Self::show_load_more_button(
+                                        ui,
+                                        self.channel_continuation.is_some(),
+                                        self.channel_loading_more,
+                                        UiAction::LoadMoreChannel,
                                         &mut actions,
                                     );
                                 }
@@ -1052,6 +1636,21 @@ impl eframe::App for RustTubeApp {
                     }
                 }
             });
+
+        // Mini-lecteur flottant en bas à droite hors de la page de lecture
+        if !matches!(self.route, AppRoute::Watch(_)) && !self.watch.is_fullscreen {
+            show_mini_player(
+                ctx,
+                &self.watch,
+                &mut self.player,
+                &snapshot,
+                &mut self.thumbnails,
+                &mut actions,
+            );
+        }
+
+        // Modale de connexion Google / YouTube
+        self.show_login_modal(ctx, &mut actions);
 
         self.handle_actions(ctx, actions);
     }

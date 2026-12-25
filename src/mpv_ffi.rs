@@ -37,6 +37,7 @@ pub const MPV_RENDER_API_TYPE_OPENGL: &[u8] = b"opengl\0";
 pub const MPV_EVENT_NONE: c_int = 0;
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
 pub const MPV_EVENT_END_FILE: c_int = 7;
+pub const MPV_EVENT_FILE_LOADED: c_int = 8;
 
 #[repr(C)]
 pub struct MpvRenderParam {

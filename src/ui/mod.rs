@@ -37,6 +37,18 @@ pub enum UiAction {
     UndoSponsorSkip,
     ClearThumbnailCache,
     CopyUrl(String),
+    RestoreWatch,
+    CloseMiniPlayer,
+    OpenLoginModal,
+    LoginFromBrowser(String),
+    LoginFromCookiesFile,
+    SyncGoogleSubscriptions,
+    LogoutGoogle,
+    LoadMoreHome,
+    LoadMoreSearch,
+    LoadMoreChannel,
+    SelectHomeCategory(usize),
+    OpenExternalUrl(String),
 }
 
 pub fn format_time(secs: f64) -> String {

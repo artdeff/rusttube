@@ -10,7 +10,7 @@ use crate::models::StreamInfo;
 use crate::mpv_ffi::{
     gl_get_proc_address, MpvEventEndFile, MpvHandle, MpvLib, MpvOpenglFbo, MpvOpenglInitParams,
     MpvRenderContext, MpvRenderParam, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR,
-    MPV_EVENT_END_FILE, MPV_EVENT_NONE, MPV_RENDER_API_TYPE_OPENGL,
+    MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_NONE, MPV_RENDER_API_TYPE_OPENGL,
     MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID,
     MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_UPDATE_FRAME,
 };
@@ -233,7 +233,7 @@ impl MpvGlState {
                 h,
                 internal_format: glow::RGBA8 as c_int,
             };
-            let mut flip_y: c_int = 0;
+            let mut flip_y: c_int = 1;
             let mut block: c_int = 0;
             let mut params = [
                 MpvRenderParam {
@@ -336,6 +336,7 @@ pub struct VideoPlayer {
     is_audio_only: bool,
     last_error: Option<String>,
     current_speed: f64,
+    pending_audio_url: Option<String>,
     pending_seek_secs: Option<f64>,
 }
 
@@ -361,6 +362,7 @@ impl VideoPlayer {
                 is_audio_only: false,
                 last_error: Some(err.to_string()),
                 current_speed: 1.0,
+                pending_audio_url: None,
                 pending_seek_secs: None,
             },
         }
@@ -386,8 +388,9 @@ impl VideoPlayer {
         let _ = lib.set_opt(handle, "vo", "libmpv");
         let _ = lib.set_opt(handle, "hwdec", hwdec);
         let _ = lib.set_opt(handle, "cache", "yes");
-        let _ = lib.set_opt(handle, "demuxer-max-bytes", "48MiB");
-        let _ = lib.set_opt(handle, "demuxer-max-back-bytes", "16MiB");
+        let _ = lib.set_opt(handle, "demuxer-max-bytes", "24MiB");
+        let _ = lib.set_opt(handle, "demuxer-max-back-bytes", "8MiB");
+        let _ = lib.set_opt(handle, "audio-display", "no");
         let _ = lib.set_opt(handle, "ytdl", "no");
         let _ = lib.set_opt(handle, "keep-open", "yes");
         let _ = lib.set_opt(handle, "video-sync", "audio");
@@ -432,6 +435,7 @@ impl VideoPlayer {
             is_audio_only: false,
             last_error: None,
             current_speed: 1.0,
+            pending_audio_url: None,
             pending_seek_secs: None,
         })
     }
@@ -455,37 +459,21 @@ impl VideoPlayer {
 
         self.last_error = None;
         self.is_audio_only = stream.audio_only;
+        self.pending_audio_url = stream.audio_url.clone();
         self.pending_seek_secs = start_at_secs.filter(|s| *s > 2.0);
 
+        let _ = lib.set_prop_str(self.handle, "audio-files", "");
         let _ = lib.set_prop_str(
             self.handle,
             "vid",
             if stream.audio_only { "no" } else { "auto" },
         );
+        let _ = lib.set_prop_str(self.handle, "aid", "auto");
 
-        let mut options = Vec::new();
-        if let Some(audio_url) = &stream.audio_url {
-            options.push(format!("audio-file=%{}%{}", audio_url.len(), audio_url));
-        }
-        if let Some(start) = self.pending_seek_secs {
-            options.push(format!("start={start:.1}"));
-        }
-
-        if options.is_empty() {
-            if let Err(e) = lib.command_strings_async(self.handle, &["loadfile", &stream.video_url, "replace"]) {
-                self.last_error = Some(e.to_string());
-                return;
-            }
-        } else {
-            // mpv >= 0.38 utilise l'index avant options, mais `replace,0,<opts>` est compatible v0.38+
-            let opts_str = options.join(",");
-            if let Err(e) = lib.command_strings_async(
-                self.handle,
-                &["loadfile", &stream.video_url, "replace", "-1", &opts_str],
-            ) {
-                self.last_error = Some(e.to_string());
-                return;
-            }
+        if let Err(e) = lib.command_strings_async(self.handle, &["loadfile", &stream.video_url, "replace"]) {
+            self.last_error = Some(e.to_string());
+            self.pending_audio_url = None;
+            return;
         }
 
         let _ = lib.set_prop_flag(self.handle, "pause", false);
@@ -548,6 +536,8 @@ impl VideoPlayer {
         }
         self.has_media = false;
         self.is_audio_only = false;
+        self.pending_audio_url = None;
+        self.pending_seek_secs = None;
     }
 
     pub fn poll_state(&mut self) -> PlayerSnapshot {
@@ -559,6 +549,7 @@ impl VideoPlayer {
         };
 
         let mut eof_reached = false;
+        let mut file_loaded = false;
         loop {
             let ev_ptr = unsafe { (lib.wait_event)(self.handle, 0.0) };
             if ev_ptr.is_null() {
@@ -568,7 +559,9 @@ impl VideoPlayer {
             if ev.event_id == MPV_EVENT_NONE {
                 break;
             }
-            if ev.event_id == MPV_EVENT_END_FILE && !ev.data.is_null() {
+            if ev.event_id == MPV_EVENT_FILE_LOADED {
+                file_loaded = true;
+            } else if ev.event_id == MPV_EVENT_END_FILE && !ev.data.is_null() {
                 let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
                 if end.reason == MPV_END_FILE_REASON_EOF {
                     eof_reached = true;
@@ -579,6 +572,18 @@ impl VideoPlayer {
                     ));
                 }
             }
+        }
+
+        if file_loaded {
+            if let Some(audio_url) = self.pending_audio_url.take() {
+                let _ = lib.command_strings_async(self.handle, &["audio-add", &audio_url, "select"]);
+            }
+            if let Some(start) = self.pending_seek_secs.take() {
+                let s = format!("{:.2}", start.max(0.0));
+                let _ = lib.command_strings_async(self.handle, &["seek", &s, "absolute"]);
+            }
+            let _ = lib.set_prop_double(self.handle, "speed", self.current_speed);
+            let _ = lib.set_prop_flag(self.handle, "pause", false);
         }
 
         let paused = lib.get_prop_flag(self.handle, "pause").unwrap_or(false);

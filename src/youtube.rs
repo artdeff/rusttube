@@ -4,12 +4,16 @@ use quick_xml::Reader;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
-use crate::models::{QualityPreset, StreamInfo, Subscription, VideoDetails, VideoItem};
+use crate::auth::GoogleAuth;
+use crate::models::{
+    QualityPreset, StreamInfo, Subscription, VideoDetails, VideoItem, VideoPage, HOME_CATEGORIES,
+};
 use crate::storage::extract_channel_id_from_url;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -35,7 +39,6 @@ fn innertube_context() -> Value {
 
 #[cfg(target_os = "windows")]
 fn hide_console(cmd: &mut Command) {
-    // CREATE_NO_WINDOW
     cmd.creation_flags(0x0800_0000);
 }
 
@@ -62,121 +65,218 @@ pub async fn check_ytdlp_version(ytdlp_path: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-pub async fn search_videos(
+pub async fn search_videos_page(
     client: &Client,
+    auth: Option<&GoogleAuth>,
     query: &str,
+    continuation: Option<&str>,
     ytdlp_path: &str,
-) -> Result<Vec<VideoItem>> {
+) -> Result<VideoPage> {
     let query = query.trim();
-    if query.is_empty() {
-        return Ok(Vec::new());
+    if query.is_empty() && continuation.is_none() {
+        return Ok(VideoPage {
+            videos: Vec::new(),
+            continuation: None,
+        });
     }
 
-    if let Ok(items) = innertube_search(client, query).await {
-        if !items.is_empty() {
-            return Ok(items);
+    if let Ok(page) = innertube_search_page(client, auth, query, continuation).await {
+        if !page.videos.is_empty() || continuation.is_some() {
+            return Ok(page);
         }
     }
 
-    // Fallback fiable via yt-dlp
-    ytdlp_search(query, ytdlp_path, 24).await
+    if continuation.is_some() {
+        return Ok(VideoPage {
+            videos: Vec::new(),
+            continuation: None,
+        });
+    }
+
+    let videos = ytdlp_search(query, ytdlp_path, 40).await?;
+    Ok(VideoPage {
+        videos,
+        continuation: None,
+    })
 }
 
-async fn innertube_search(client: &Client, query: &str) -> Result<Vec<VideoItem>> {
-    let body = json!({
-        "context": innertube_context(),
-        "query": query,
-        "params": "EgIQAQ==" // videos only
-    });
-    let resp = client
+async fn innertube_search_page(
+    client: &Client,
+    auth: Option<&GoogleAuth>,
+    query: &str,
+    continuation: Option<&str>,
+) -> Result<VideoPage> {
+    let body = if let Some(token) = continuation {
+        json!({
+            "context": innertube_context(),
+            "continuation": token,
+        })
+    } else {
+        json!({
+            "context": innertube_context(),
+            "query": query,
+            "params": "EgIQAQ==" // videos only
+        })
+    };
+
+    let req = client
         .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
         .header("Origin", "https://www.youtube.com")
         .header("Referer", "https://www.youtube.com/")
-        .json(&body)
-        .send()
-        .await?;
+        .json(&body);
+    let req = match auth {
+        Some(a) => a.apply_auth_headers(req),
+        None => req,
+    };
+    let resp = req.send().await?;
 
     if !resp.status().is_success() {
         anyhow::bail!("InnerTube search HTTP {}", resp.status());
     }
     let val: Value = resp.json().await?;
-    Ok(extract_videos_from_json(&val, 36))
+    Ok(VideoPage {
+        videos: extract_videos_from_json(&val, 60),
+        continuation: extract_continuation_token(&val),
+    })
 }
 
-pub async fn fetch_home_videos(client: &Client, ytdlp_path: &str) -> Result<Vec<VideoItem>> {
-    // Tenter browse accueil ou tendances
-    for browse_id in ["FEwhat_to_watch", "FEtrending"] {
-        if let Ok(items) = innertube_browse(client, browse_id, None).await {
-            if !items.is_empty() {
-                return Ok(items);
+pub async fn fetch_home_page(
+    client: &Client,
+    auth: Option<&GoogleAuth>,
+    category_idx: usize,
+    continuation: Option<&str>,
+    ytdlp_path: &str,
+) -> Result<VideoPage> {
+    let logged_in = auth.map(|a| a.is_logged_in()).unwrap_or(false);
+
+    // Connecté + catégorie "Tout" : vrai fil d'accueil personnalisé YouTube
+    if category_idx == 0 && logged_in {
+        if let Ok(page) = innertube_browse_page(client, auth, "FEwhat_to_watch", None, continuation).await {
+            if !page.videos.is_empty() || continuation.is_some() {
+                return Ok(page);
             }
         }
     }
-    // Fallback sur une recherche populaire
-    ytdlp_search("tendances technologie science musique france", ytdlp_path, 20).await
+
+    let query = HOME_CATEGORIES
+        .get(category_idx)
+        .map(|(_, q)| *q)
+        .filter(|q| !q.is_empty())
+        .unwrap_or("youtube france nouvelles vidéos populaires");
+
+    search_videos_page(client, auth, query, continuation, ytdlp_path).await
 }
 
-pub async fn fetch_channel_videos(
+pub async fn fetch_channel_page(
     client: &Client,
+    auth: Option<&GoogleAuth>,
     channel_id: &str,
+    continuation: Option<&str>,
     ytdlp_path: &str,
-) -> Result<Vec<VideoItem>> {
-    if let Ok(items) = innertube_browse(client, channel_id, Some("EgZ2aWRlb3PyBgQKAjoA")).await {
-        if !items.is_empty() {
-            return Ok(items);
+) -> Result<VideoPage> {
+    if let Ok(page) = innertube_browse_page(
+        client,
+        auth,
+        channel_id,
+        Some("EgZ2aWRlb3PyBgQKAjoA"),
+        continuation,
+    )
+    .await
+    {
+        if !page.videos.is_empty() || continuation.is_some() {
+            return Ok(page);
         }
     }
+
+    if continuation.is_some() {
+        return Ok(VideoPage {
+            videos: Vec::new(),
+            continuation: None,
+        });
+    }
+
     // Fallback RSS
     if let Ok(items) = fetch_channel_rss(client, channel_id, "").await {
         if !items.is_empty() {
-            return Ok(items);
+            return Ok(VideoPage {
+                videos: items,
+                continuation: None,
+            });
         }
     }
+
     let url = format!("https://www.youtube.com/channel/{channel_id}/videos");
-    ytdlp_flat_playlist(&url, ytdlp_path, 24).await
+    let videos = ytdlp_flat_playlist(&url, ytdlp_path, 40).await?;
+    Ok(VideoPage {
+        videos,
+        continuation: None,
+    })
 }
 
-async fn innertube_browse(
+async fn innertube_browse_page(
     client: &Client,
+    auth: Option<&GoogleAuth>,
     browse_id: &str,
     params: Option<&str>,
-) -> Result<Vec<VideoItem>> {
-    let mut body = json!({
-        "context": innertube_context(),
-        "browseId": browse_id,
-    });
-    if let Some(p) = params {
-        body["params"] = json!(p);
-    }
+    continuation: Option<&str>,
+) -> Result<VideoPage> {
+    let body = if let Some(token) = continuation {
+        json!({
+            "context": innertube_context(),
+            "continuation": token,
+        })
+    } else {
+        let mut b = json!({
+            "context": innertube_context(),
+            "browseId": browse_id,
+        });
+        if let Some(p) = params {
+            b["params"] = json!(p);
+        }
+        b
+    };
 
-    let resp = client
+    let req = client
         .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
         .header("Origin", "https://www.youtube.com")
         .header("Referer", "https://www.youtube.com/")
-        .json(&body)
-        .send()
-        .await?;
+        .json(&body);
+    let req = match auth {
+        Some(a) => a.apply_auth_headers(req),
+        None => req,
+    };
+    let resp = req.send().await?;
 
     if !resp.status().is_success() {
         anyhow::bail!("InnerTube browse HTTP {}", resp.status());
     }
     let val: Value = resp.json().await?;
-    Ok(extract_videos_from_json(&val, 40))
+    Ok(VideoPage {
+        videos: extract_videos_from_json(&val, 60),
+        continuation: extract_continuation_token(&val),
+    })
 }
 
-pub async fn fetch_video_details(client: &Client, video_id: &str) -> Result<VideoDetails> {
+pub async fn fetch_video_details(
+    client: &Client,
+    auth: Option<&GoogleAuth>,
+    video_id: &str,
+) -> Result<VideoDetails> {
     let body = json!({
         "context": innertube_context(),
         "videoId": video_id,
     });
 
-    let resp = client
+    let req = client
         .post("https://www.youtube.com/youtubei/v1/next?prettyPrint=false")
         .header("Origin", "https://www.youtube.com")
         .header("Referer", format!("https://www.youtube.com/watch?v={video_id}"))
-        .json(&body)
-        .send()
-        .await?;
+        .json(&body);
+    let req = match auth {
+        Some(a) => a.apply_auth_headers(req),
+        None => req,
+    };
+    let resp = req.send().await?;
 
     if !resp.status().is_success() {
         anyhow::bail!("InnerTube next HTTP {}", resp.status());
@@ -242,7 +342,7 @@ pub async fn fetch_video_details(client: &Client, video_id: &str) -> Result<Vide
         }
     }
 
-    let mut related = extract_videos_from_json(&val, 25);
+    let mut related = extract_videos_from_json(&val, 40);
     related.retain(|v| v.id != video_id);
 
     Ok(VideoDetails {
@@ -269,7 +369,10 @@ fn find_like_count(val: &Value) -> Option<String> {
     match val {
         Value::Object(map) => {
             if let Some(t) = map.get("toggledText").or_else(|| map.get("defaultText")) {
-                if let Some(a11y) = t.pointer("/accessibility/accessibilityData/label").and_then(|v| v.as_str()) {
+                if let Some(a11y) = t
+                    .pointer("/accessibility/accessibilityData/label")
+                    .and_then(|v| v.as_str())
+                {
                     if a11y.to_lowercase().contains("like") || a11y.to_lowercase().contains("j'aime") {
                         let simple = text_from_runs(Some(t));
                         if !simple.is_empty() {
@@ -304,6 +407,7 @@ pub async fn resolve_stream(
     video_id: &str,
     quality: QualityPreset,
     ytdlp_path: &str,
+    cookies_file: Option<&Path>,
     cookies_from_browser: Option<&str>,
 ) -> Result<StreamInfo> {
     let bin = if ytdlp_path.trim().is_empty() {
@@ -321,7 +425,9 @@ pub async fn resolve_stream(
         "-f",
         quality.ytdlp_format(),
     ]);
-    if let Some(browser) = cookies_from_browser {
+    if let Some(cf) = cookies_file.filter(|p| p.exists()) {
+        cmd.args(["--cookies", &cf.to_string_lossy()]);
+    } else if let Some(browser) = cookies_from_browser {
         let b = browser.trim();
         if !b.is_empty() {
             cmd.args(["--cookies-from-browser", b]);
@@ -358,40 +464,41 @@ pub async fn resolve_stream(
         .ok_or_else(|| anyhow!("Réponse JSON vide de yt-dlp"))?;
     let val: Value = serde_json::from_str(json_line)?;
 
-    let (video_url, audio_url) = if let Some(req) = val.get("requested_formats").and_then(|v| v.as_array()) {
-        let v_url = req
-            .iter()
-            .find(|f| f.get("vcodec").and_then(|c| c.as_str()).unwrap_or("none") != "none")
-            .and_then(|f| f.get("url").and_then(|u| u.as_str()))
-            .map(str::to_string);
-        let a_url = req
-            .iter()
-            .find(|f| {
-                f.get("acodec").and_then(|c| c.as_str()).unwrap_or("none") != "none"
-                    && f.get("vcodec").and_then(|c| c.as_str()).unwrap_or("none") == "none"
-            })
-            .and_then(|f| f.get("url").and_then(|u| u.as_str()))
-            .map(str::to_string);
+    let (video_url, audio_url) =
+        if let Some(req) = val.get("requested_formats").and_then(|v| v.as_array()) {
+            let v_url = req
+                .iter()
+                .find(|f| f.get("vcodec").and_then(|c| c.as_str()).unwrap_or("none") != "none")
+                .and_then(|f| f.get("url").and_then(|u| u.as_str()))
+                .map(str::to_string);
+            let a_url = req
+                .iter()
+                .find(|f| {
+                    f.get("acodec").and_then(|c| c.as_str()).unwrap_or("none") != "none"
+                        && f.get("vcodec").and_then(|c| c.as_str()).unwrap_or("none") == "none"
+                })
+                .and_then(|f| f.get("url").and_then(|u| u.as_str()))
+                .map(str::to_string);
 
-        match v_url {
-            Some(v) => (v, a_url),
-            None => {
-                let first = req
-                    .first()
-                    .and_then(|f| f.get("url").and_then(|u| u.as_str()))
-                    .map(str::to_string)
-                    .ok_or_else(|| anyhow!("Aucun flux trouvé dans requested_formats"))?;
-                (first, None)
+            match v_url {
+                Some(v) => (v, a_url),
+                None => {
+                    let first = req
+                        .first()
+                        .and_then(|f| f.get("url").and_then(|u| u.as_str()))
+                        .map(str::to_string)
+                        .ok_or_else(|| anyhow!("Aucun flux trouvé dans requested_formats"))?;
+                    (first, None)
+                }
             }
-        }
-    } else {
-        let direct = val
-            .get("url")
-            .and_then(|u| u.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| anyhow!("Aucune URL de flux trouvée par yt-dlp"))?;
-        (direct, None)
-    };
+        } else {
+            let direct = val
+                .get("url")
+                .and_then(|u| u.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| anyhow!("Aucune URL de flux trouvée par yt-dlp"))?;
+            (direct, None)
+        };
 
     let title = val
         .get("title")
@@ -557,14 +664,13 @@ pub async fn fetch_subscriptions_feed(
         }
     }
 
-    // Tri décroissant par date ISO (RFC3339 stocké temporairement dans published_text)
     all.sort_by(|a, b| b.published_text.cmp(&a.published_text));
     for item in &mut all {
         if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&item.published_text) {
             item.published_text = dt.format("%d/%m/%Y").to_string();
         }
     }
-    all.truncate(120);
+    all.truncate(150);
     all
 }
 
@@ -730,7 +836,6 @@ pub async fn resolve_channel(client: &Client, input: &str) -> Result<(String, St
         anyhow::bail!("Veuillez saisir un identifiant, un @handle ou une URL YouTube.");
     }
 
-    // Cas direct : UC...
     if trimmed.starts_with("UC") && trimmed.len() >= 20 && !trimmed.contains('/') {
         let name = fetch_channel_rss(client, trimmed, trimmed)
             .await
@@ -741,7 +846,6 @@ pub async fn resolve_channel(client: &Client, input: &str) -> Result<(String, St
         return Ok((trimmed.to_string(), name));
     }
 
-    // Cas URL contenant /channel/UC...
     if let Some(id) = extract_channel_id_from_url(trimmed) {
         let name = fetch_channel_rss(client, &id, &id)
             .await
@@ -798,6 +902,44 @@ fn decode_html_entities(s: &str) -> String {
         .replace("&gt;", ">")
 }
 
+pub fn extract_continuation_token(root: &Value) -> Option<String> {
+    walk_continuation(root)
+}
+
+fn walk_continuation(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(cont) = map.get("continuationItemRenderer") {
+                if let Some(tok) = cont
+                    .pointer("/continuationEndpoint/continuationCommand/token")
+                    .and_then(|v| v.as_str())
+                {
+                    if !tok.is_empty() {
+                        return Some(tok.to_string());
+                    }
+                }
+            }
+            if let Some(tok) = map
+                .get("continuationCommand")
+                .and_then(|c| c.get("token"))
+                .and_then(|v| v.as_str())
+            {
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+            for v in map.values() {
+                if let Some(found) = walk_continuation(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().rev().find_map(walk_continuation),
+        _ => None,
+    }
+}
+
 pub fn extract_videos_from_json(root: &Value, max_items: usize) -> Vec<VideoItem> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -823,6 +965,16 @@ fn walk_videos(val: &Value, out: &mut Vec<VideoItem>, seen: &mut HashSet<String>
                     }
                 }
             }
+            if let Some(lockup) = map.get("lockupViewModel") {
+                if let Some(item) = parse_lockup_view_model(lockup) {
+                    if seen.insert(item.id.clone()) {
+                        out.push(item);
+                        if out.len() >= max_items {
+                            return;
+                        }
+                    }
+                }
+            }
             for v in map.values() {
                 walk_videos(v, out, seen, max_items);
                 if out.len() >= max_items {
@@ -839,6 +991,132 @@ fn walk_videos(val: &Value, out: &mut Vec<VideoItem>, seen: &mut HashSet<String>
             }
         }
         _ => {}
+    }
+}
+
+fn parse_lockup_view_model(l: &Value) -> Option<VideoItem> {
+    if let Some(ct) = l.get("contentType").and_then(|v| v.as_str()) {
+        let up = ct.to_uppercase();
+        if up.contains("PLAYLIST") || up.contains("CHANNEL") || up.contains("PODCAST") {
+            return None;
+        }
+    }
+
+    let id = l
+        .get("contentId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            l.pointer("/rendererContext/commandContext/onTap/innertubeCommand/watchEndpoint/videoId")
+                .and_then(|v| v.as_str())
+        })?
+        .to_string();
+
+    if id.len() != 11 {
+        return None;
+    }
+
+    let title = l
+        .pointer("/metadata/lockupMetadataViewModel/title/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if title.is_empty() {
+        return None;
+    }
+
+    let thumbnail_url = l
+        .pointer("/contentImage/thumbnailViewModel/image/sources")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|s| s.get("url"))
+        .and_then(|u| u.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"));
+
+    let duration_text = find_badge_text(l.pointer("/contentImage/thumbnailViewModel/overlays"))
+        .unwrap_or_default();
+    let duration_secs = parse_duration_text(&duration_text);
+
+    let mut channel_name = String::new();
+    let mut views_text = String::new();
+    let mut published_text = String::new();
+
+    if let Some(rows) = l
+        .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows")
+        .and_then(|v| v.as_array())
+    {
+        if let Some(r0) = rows.first() {
+            if let Some(parts) = r0.get("metadataParts").and_then(|v| v.as_array()) {
+                if let Some(p0) = parts.first() {
+                    channel_name = p0
+                        .pointer("/text/content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+            }
+        }
+        if let Some(r1) = rows.get(1) {
+            if let Some(parts) = r1.get("metadataParts").and_then(|v| v.as_array()) {
+                if let Some(p0) = parts.first() {
+                    views_text = p0
+                        .pointer("/text/content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+                if let Some(p1) = parts.get(1) {
+                    published_text = p1
+                        .pointer("/text/content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+            }
+        }
+    }
+
+    let channel_id = l
+        .pointer("/metadata/lockupMetadataViewModel/image/decoratedAvatarViewModel/rendererContext/commandContext/onTap/innertubeCommand/browseEndpoint/browseId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    Some(VideoItem {
+        id,
+        title,
+        channel_name,
+        channel_id,
+        duration_text,
+        duration_secs,
+        views_text,
+        published_text,
+        thumbnail_url,
+        description: String::new(),
+    })
+}
+
+fn find_badge_text(val: Option<&Value>) -> Option<String> {
+    let val = val?;
+    match val {
+        Value::Object(map) => {
+            if let Some(badge) = map.get("thumbnailBadgeViewModel") {
+                if let Some(t) = badge.get("text").and_then(|v| v.as_str()) {
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+            for v in map.values() {
+                if let Some(found) = find_badge_text(Some(v)) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(|i| find_badge_text(Some(i))),
+        _ => None,
     }
 }
 
@@ -998,7 +1276,7 @@ mod tests {
                 "items": [
                     {
                         "videoRenderer": {
-                            "videoId": "abc123XYZ",
+                            "videoId": "abc123XYZ00",
                             "title": { "runs": [{ "text": "Découvrir egui en Rust" }] },
                             "ownerText": {
                                 "runs": [{
@@ -1019,10 +1297,92 @@ mod tests {
 
         let items = extract_videos_from_json(&json, 10);
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].id, "abc123XYZ");
+        assert_eq!(items[0].id, "abc123XYZ00");
         assert_eq!(items[0].title, "Découvrir egui en Rust");
         assert_eq!(items[0].duration_secs, Some(754.0));
         assert_eq!(items[0].channel_id, "UC1234567890123456789012");
+    }
+
+    #[test]
+    fn parses_lockup_view_model_and_continuation() {
+        let json: Value = serde_json::json!({
+            "results": [
+                {
+                    "lockupViewModel": {
+                        "contentId": "7eInvwz7m7U",
+                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                        "contentImage": {
+                            "thumbnailViewModel": {
+                                "image": {
+                                    "sources": [
+                                        { "url": "https://i.ytimg.com/vi/7eInvwz7m7U/hqdefault.jpg" }
+                                    ]
+                                },
+                                "overlays": [
+                                    {
+                                        "thumbnailBottomOverlayViewModel": {
+                                            "badges": [
+                                                { "thumbnailBadgeViewModel": { "text": "4:33:15" } }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "RUST Full Course" },
+                                "image": {
+                                    "decoratedAvatarViewModel": {
+                                        "rendererContext": {
+                                            "commandContext": {
+                                                "onTap": {
+                                                    "innertubeCommand": {
+                                                        "browseEndpoint": { "browseId": "UCabcdefghijklmnopqrstuv" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                "metadata": {
+                                    "contentMetadataViewModel": {
+                                        "metadataRows": [
+                                            { "metadataParts": [{ "text": { "content": "Cloud X Berry" } }] },
+                                            { "metadataParts": [
+                                                { "text": { "content": "62 k vues" } },
+                                                { "text": { "content": "il y a 9 jours" } }
+                                            ]}
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "continuationItemRenderer": {
+                        "continuationEndpoint": {
+                            "continuationCommand": { "token": "NEXT_PAGE_TOKEN_123" }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let items = extract_videos_from_json(&json, 10);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "7eInvwz7m7U");
+        assert_eq!(items[0].title, "RUST Full Course");
+        assert_eq!(items[0].channel_name, "Cloud X Berry");
+        assert_eq!(items[0].channel_id, "UCabcdefghijklmnopqrstuv");
+        assert_eq!(items[0].duration_text, "4:33:15");
+        assert_eq!(items[0].views_text, "62 k vues");
+        assert_eq!(items[0].published_text, "il y a 9 jours");
+        assert_eq!(
+            extract_continuation_token(&json).as_deref(),
+            Some("NEXT_PAGE_TOKEN_123")
+        );
     }
 
     #[test]

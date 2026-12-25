@@ -30,6 +30,25 @@ impl VideoItem {
 }
 
 #[derive(Debug, Clone)]
+pub struct VideoPage {
+    pub videos: Vec<VideoItem>,
+    pub continuation: Option<String>,
+}
+
+pub const HOME_CATEGORIES: &[(&str, &str)] = &[
+    ("Tout", ""),
+    ("Gaming", "gaming jeux video fr"),
+    ("Musique", "musique clips officiels"),
+    ("Tech & Dev", "technologie informatique programmation"),
+    ("Science", "science vulgarisation documentaire"),
+    ("Cinéma", "cinéma bandes annonces critiques"),
+    ("Humour", "humour comédie youtube fr"),
+    ("Sport", "sport résumé match"),
+    ("Actualités", "actualités france monde"),
+    ("Podcasts", "podcast interview france"),
+];
+
+#[derive(Debug, Clone)]
 pub struct VideoDetails {
     pub video: VideoItem,
     pub description: String,
@@ -109,14 +128,14 @@ impl QualityPreset {
 
     pub fn ytdlp_format(&self) -> &'static str {
         match self {
-            QualityPreset::Best => "bv*+ba/b",
-            QualityPreset::P2160 => "bv*[height<=2160]+ba/b[height<=2160]/b",
-            QualityPreset::P1440 => "bv*[height<=1440]+ba/b[height<=1440]/b",
-            QualityPreset::P1080 => "bv*[height<=1080]+ba/b[height<=1080]/b",
-            QualityPreset::P720 => "bv*[height<=720]+ba/b[height<=720]/b",
-            QualityPreset::P480 => "bv*[height<=480]+ba/b[height<=480]/b",
-            QualityPreset::P360 => "bv*[height<=360]+ba/b[height<=360]/b",
-            QualityPreset::AudioOnly => "bestaudio/best",
+            QualityPreset::Best => "bv*[protocol!=m3u8_native]+ba[protocol!=m3u8_native]/bv*+ba/b",
+            QualityPreset::P2160 => "bv*[height<=2160][protocol!=m3u8_native]+ba[protocol!=m3u8_native]/bv*[height<=2160]+ba/b[height<=2160]/b",
+            QualityPreset::P1440 => "bv*[height<=1440][protocol!=m3u8_native]+ba[protocol!=m3u8_native]/bv*[height<=1440]+ba/b[height<=1440]/b",
+            QualityPreset::P1080 => "bv*[height<=1080][protocol!=m3u8_native]+ba[protocol!=m3u8_native]/bv*[height<=1080]+ba/b[height<=1080]/b",
+            QualityPreset::P720 => "bv*[height<=720][protocol!=m3u8_native]+ba[protocol!=m3u8_native]/bv*[height<=720]+ba/b[height<=720]/b",
+            QualityPreset::P480 => "bv*[height<=480][protocol!=m3u8_native]+ba[protocol!=m3u8_native]/bv*[height<=480]+ba/b[height<=480]/b",
+            QualityPreset::P360 => "bv*[height<=360][protocol!=m3u8_native]+ba[protocol!=m3u8_native]/bv*[height<=360]+ba/b[height<=360]/b",
+            QualityPreset::AudioOnly => "bestaudio[protocol!=m3u8_native]/bestaudio/best",
         }
     }
 }
@@ -229,7 +248,10 @@ mod tests {
 
     #[test]
     fn quality_preset_formats_are_valid() {
-        assert_eq!(QualityPreset::AudioOnly.ytdlp_format(), "bestaudio/best");
+        assert_eq!(
+            QualityPreset::AudioOnly.ytdlp_format(),
+            "bestaudio[protocol!=m3u8_native]/bestaudio/best"
+        );
         assert!(QualityPreset::P1080.ytdlp_format().contains("height<=1080"));
         assert!(QualityPreset::P720.ytdlp_format().contains("height<=720"));
         assert!(QualityPreset::P360.ytdlp_format().contains("height<=360"));

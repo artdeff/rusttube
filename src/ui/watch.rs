@@ -672,9 +672,14 @@ fn render_video_info(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add(
-                    egui::Button::new(RichText::new("📋 Copier lien").size(12.5))
-                        .fill(theme::BG_CHIP)
-                        .corner_radius(CornerRadius::same(18)),
+                    egui::Button::new(
+                        RichText::new("Copier lien")
+                            .size(12.5)
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .fill(theme::BG_CHIP)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(18)),
                 )
                 .clicked()
             {
@@ -683,22 +688,32 @@ fn render_video_info(
             if let Some(likes) = watch.details.as_ref().and_then(|d| d.like_count.as_deref()) {
                 Frame::NONE
                     .fill(theme::BG_CHIP)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                     .corner_radius(CornerRadius::same(18))
                     .inner_margin(Margin::symmetric(12, 6))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(format!("👍 {likes}")).size(12.5));
+                        ui.label(
+                            RichText::new(format!("👍 {likes}"))
+                                .size(12.5)
+                                .color(theme::TEXT_PRIMARY),
+                        );
                     });
             }
             let audio_lbl = if watch.current_quality.is_audio_only() {
-                "🎬 Vidéo"
+                "Vidéo"
             } else {
-                "🎧 Audio seul"
+                "Audio seul"
             };
             if ui
                 .add(
-                    egui::Button::new(RichText::new(audio_lbl).size(12.5))
-                        .fill(theme::BG_CHIP)
-                        .corner_radius(CornerRadius::same(18)),
+                    egui::Button::new(
+                        RichText::new(audio_lbl)
+                            .size(12.5)
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .fill(theme::BG_CHIP)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(18)),
                 )
                 .clicked()
             {
@@ -845,5 +860,152 @@ fn render_related_column(
                 show_compact_video_row(ui, item, thumbnails, prog, actions);
                 ui.add_space(8.0);
             }
+        });
+}
+
+/// Mini-lecteur flottant en bas à droite lorsqu'on navigue hors de la page de lecture.
+pub fn show_mini_player(
+    ctx: &egui::Context,
+    watch: &WatchViewState,
+    player: &mut VideoPlayer,
+    snapshot: &PlayerSnapshot,
+    thumbnails: &mut ThumbnailCache,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(video) = &watch.current_video else {
+        return;
+    };
+    if !snapshot.has_media && !watch.loading_stream {
+        return;
+    }
+
+    let mini_w = 340.0;
+    let video_h = 191.0;
+
+    egui::Area::new(egui::Id::new("rusttube_miniplayer"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let card = Frame::NONE
+                .fill(theme::BG_ELEVATED)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(12))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 8],
+                    blur: 24,
+                    spread: 2,
+                    color: Color32::from_black_alpha(190),
+                })
+                .inner_margin(Margin::ZERO);
+
+            card.show(ui, |ui| {
+                ui.set_width(mini_w);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                // Surface vidéo 16:9
+                let (vrect, vresp) =
+                    ui.allocate_exact_size(Vec2::new(mini_w, video_h), egui::Sense::click());
+                if snapshot.is_audio_only || !player.is_available() {
+                    if let Some(tid) = thumbnails.get_or_load(&video.effective_thumbnail_url()) {
+                        ui.painter().image(
+                            tid,
+                            vrect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.painter()
+                            .rect_filled(vrect, CornerRadius::ZERO, Color32::BLACK);
+                    }
+                } else {
+                    ui.painter()
+                        .rect_filled(vrect, CornerRadius::ZERO, Color32::BLACK);
+                    player.paint_video(ui, vrect);
+                }
+
+                // Barre de progression fine en bas de la miniature vidéo
+                let duration = if snapshot.duration_secs > 0.0 {
+                    snapshot.duration_secs
+                } else {
+                    video.duration_secs.unwrap_or(0.0)
+                };
+                if duration > 0.0 {
+                    let frac = (snapshot.position_secs / duration).clamp(0.0, 1.0) as f32;
+                    let bg = egui::Rect::from_min_max(
+                        egui::pos2(vrect.left(), vrect.bottom() - 3.0),
+                        vrect.right_bottom(),
+                    );
+                    ui.painter()
+                        .rect_filled(bg, CornerRadius::ZERO, Color32::from_white_alpha(80));
+                    let fg = egui::Rect::from_min_max(
+                        bg.min,
+                        egui::pos2(bg.left() + bg.width() * frac, bg.bottom()),
+                    );
+                    ui.painter()
+                        .rect_filled(fg, CornerRadius::ZERO, theme::YT_RED);
+                }
+
+                if vresp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Agrandir le lecteur")
+                    .clicked()
+                {
+                    actions.push(UiAction::RestoreWatch);
+                }
+
+                // Barre de titre & contrôles
+                Frame::NONE
+                    .fill(theme::BG_ELEVATED)
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let info_w = mini_w - 118.0;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(info_w, 34.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(crate::ui::truncate_text(&video.title, 30))
+                                                .size(12.5)
+                                                .strong()
+                                                .color(theme::TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if !video.channel_name.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(crate::ui::truncate_text(
+                                                    &video.channel_name,
+                                                    28,
+                                                ))
+                                                .size(11.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                },
+                            );
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ctrl_btn(ui, "✕", "Fermer le mini-lecteur").clicked() {
+                                        actions.push(UiAction::CloseMiniPlayer);
+                                    }
+                                    if ctrl_btn(ui, "⤢", "Revenir au grand lecteur").clicked() {
+                                        actions.push(UiAction::RestoreWatch);
+                                    }
+                                    let pp = if snapshot.paused { "▶" } else { "⏸" };
+                                    if ctrl_btn(ui, pp, "Lecture / Pause").clicked() {
+                                        player.toggle_pause();
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
         });
 }

@@ -3156,10 +3156,12 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "sha1",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "urlencoding",
+ "webbrowser",
  "windows-sys 0.59.0",
 ]
 
