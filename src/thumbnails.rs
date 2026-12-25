@@ -1,11 +1,11 @@
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use reqwest::Client;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
-const MAX_CACHED_TEXTURES: usize = 48;
-const MAX_CACHED_AVATARS: usize = 80;
+const MAX_CACHED_TEXTURES: usize = 120;
+const MAX_CACHED_AVATARS: usize = 120;
 const MAX_THUMB_W: u32 = 360;
 const MAX_THUMB_H: u32 = 202;
 const AVATAR_SIZE: u32 = 48;
@@ -16,11 +16,60 @@ struct DecodedImage {
     image: ColorImage,
 }
 
+struct LruCache<V> {
+    entries: HashMap<String, (V, u64)>,
+    tick: u64,
+    max_entries: usize,
+}
+
+impl<V> LruCache<V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+            max_entries,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get(&mut self, key: &str) -> Option<&V> {
+        let t = self.next_tick();
+        if let Some((_, last_used)) = self.entries.get_mut(key) {
+            *last_used = t;
+            return self.entries.get(key).map(|(v, _)| v);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        let t = self.next_tick();
+        self.entries.insert(key, (value, t));
+        while self.entries.len() > self.max_entries {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 pub struct ThumbnailCache {
-    textures: HashMap<String, TextureHandle>,
-    order: VecDeque<String>,
-    avatars: HashMap<String, TextureHandle>,
-    avatar_order: VecDeque<String>,
+    textures: LruCache<TextureHandle>,
+    avatars: LruCache<TextureHandle>,
     in_flight: HashSet<String>,
     failed: HashSet<String>,
     tx: mpsc::Sender<DecodedImage>,
@@ -36,10 +85,8 @@ impl ThumbnailCache {
         let (tx, rx) = mpsc::channel(32);
         let (fail_tx, fail_rx) = mpsc::channel(32);
         Self {
-            textures: HashMap::new(),
-            order: VecDeque::new(),
-            avatars: HashMap::new(),
-            avatar_order: VecDeque::new(),
+            textures: LruCache::new(MAX_CACHED_TEXTURES),
+            avatars: LruCache::new(MAX_CACHED_AVATARS),
             in_flight: HashSet::new(),
             failed: HashSet::new(),
             tx,
@@ -57,9 +104,9 @@ impl ThumbnailCache {
             self.in_flight.remove(&decoded.url);
             let tex = ctx.load_texture(&decoded.url, decoded.image, TextureOptions::LINEAR);
             if decoded.is_avatar {
-                self.insert_avatar(decoded.url, tex);
+                self.avatars.insert(decoded.url, tex);
             } else {
-                self.insert_thumb(decoded.url, tex);
+                self.textures.insert(decoded.url, tex);
             }
             uploaded = true;
         }
@@ -124,38 +171,8 @@ impl ThumbnailCache {
 
     pub fn clear(&mut self) {
         self.textures.clear();
-        self.order.clear();
         self.avatars.clear();
-        self.avatar_order.clear();
         self.failed.clear();
-    }
-
-    fn insert_thumb(&mut self, url: String, handle: TextureHandle) {
-        if self.textures.contains_key(&url) {
-            self.order.retain(|u| u != &url);
-        }
-        self.order.push_back(url.clone());
-        self.textures.insert(url, handle);
-
-        while self.order.len() > MAX_CACHED_TEXTURES {
-            if let Some(oldest) = self.order.pop_front() {
-                self.textures.remove(&oldest);
-            }
-        }
-    }
-
-    fn insert_avatar(&mut self, url: String, handle: TextureHandle) {
-        if self.avatars.contains_key(&url) {
-            self.avatar_order.retain(|u| u != &url);
-        }
-        self.avatar_order.push_back(url.clone());
-        self.avatars.insert(url, handle);
-
-        while self.avatar_order.len() > MAX_CACHED_AVATARS {
-            if let Some(oldest) = self.avatar_order.pop_front() {
-                self.avatars.remove(&oldest);
-            }
-        }
     }
 }
 
@@ -208,4 +225,25 @@ async fn fetch_and_decode(client: &Client, url: &str, is_avatar: bool) -> Option
     .await
     .ok()
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lru_evicts_least_recently_used_not_visible_entries() {
+        let mut cache: LruCache<u32> = LruCache::new(3);
+        cache.insert("a".into(), 1);
+        cache.insert("b".into(), 2);
+        cache.insert("c".into(), 3);
+        // "a" redevient récemment utilisé (visible)
+        assert_eq!(cache.get("a"), Some(&1));
+        // L'ajout de "d" doit évincer "b" (le moins récemment utilisé), pas "a"
+        cache.insert("d".into(), 4);
+        assert_eq!(cache.get("a"), Some(&1));
+        assert_eq!(cache.get("b"), None);
+        assert_eq!(cache.get("c"), Some(&3));
+        assert_eq!(cache.get("d"), Some(&4));
+    }
 }

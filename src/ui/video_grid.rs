@@ -49,8 +49,13 @@ pub fn show_video_card(
             ui.set_width(width);
             let (thumb_rect, thumb_resp) =
                 ui.allocate_exact_size(Vec2::new(width, thumb_h), egui::Sense::click());
+            let is_visible = ui.clip_rect().expand(350.0).intersects(thumb_rect);
 
-            let tex_id = thumbnails.get_or_load(&video.effective_thumbnail_url());
+            let tex_id = if is_visible {
+                thumbnails.get_or_load(&video.effective_thumbnail_url())
+            } else {
+                None
+            };
             if let Some(tid) = tex_id {
                 ui.painter().image(
                     tid,
@@ -164,10 +169,15 @@ pub fn show_video_card(
             let mut open_from_title = false;
             ui.horizontal_top(|ui| {
                 if !video.channel_name.is_empty() || !video.channel_avatar_url.is_empty() {
+                    let avatar_url = if is_visible {
+                        video.channel_avatar_url.as_str()
+                    } else {
+                        ""
+                    };
                     let av = draw_avatar_image(
                         ui,
                         &video.channel_name,
-                        &video.channel_avatar_url,
+                        avatar_url,
                         32.0,
                         thumbnails,
                     );
@@ -259,7 +269,13 @@ pub fn show_compact_video_row(
             let row_resp = ui.horizontal_top(|ui| {
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), egui::Sense::click());
-                if let Some(tid) = thumbnails.get_or_load(&video.effective_thumbnail_url()) {
+                let is_visible = ui.clip_rect().expand(350.0).intersects(rect);
+                let tex_id = if is_visible {
+                    thumbnails.get_or_load(&video.effective_thumbnail_url())
+                } else {
+                    None
+                };
+                if let Some(tid) = tex_id {
                     ui.painter().image(
                         tid,
                         rect,

@@ -186,11 +186,38 @@ fn render_player_surface(
         player.paint_video(ui, rect);
     }
 
-    // Clic simple play/pause, double-clic plein écran
-    if interact.double_clicked() {
-        actions.push(UiAction::ToggleFullscreen);
-    } else if interact.clicked() && player.is_available() && snapshot.has_media {
-        player.toggle_pause();
+    // Barre overlay inférieure (calculée avant le test de visibilité / clic)
+    let bar_h = 66.0;
+    let bar_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), rect.bottom() - bar_h),
+        rect.right_bottom(),
+    );
+
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let pointer_in = hover_pos.map(|p| rect.contains(p)).unwrap_or(false);
+    let pointer_in_bar = hover_pos.map(|p| bar_rect.contains(p)).unwrap_or(false);
+    let popup_open = ui.memory(|m| m.any_popup_open());
+    let show_controls = snapshot.paused
+        || !snapshot.has_media
+        || watch.loading_stream
+        || watch.seeking_drag
+        || snapshot.is_audio_only
+        || popup_open
+        || pointer_in_bar
+        || (pointer_in && watch.last_mouse_move.elapsed() < Duration::from_millis(2800));
+
+    // Clic simple play/pause, double-clic plein écran (en ignorant les clics dans la barre de contrôles)
+    let click_in_bar = show_controls
+        && interact
+            .interact_pointer_pos()
+            .map(|p| bar_rect.contains(p))
+            .unwrap_or(false);
+    if !click_in_bar {
+        if interact.double_clicked() {
+            actions.push(UiAction::ToggleFullscreen);
+        } else if interact.clicked() && player.is_available() && snapshot.has_media {
+            player.toggle_pause();
+        }
     }
 
     // Indicateur de chargement / erreur flux
@@ -281,28 +308,10 @@ fn render_player_surface(
         }
     }
 
-    // Visibilité de la barre de contrôles (auto-hide après 2.8s en lecture)
-    let pointer_in = ui
-        .input(|i| i.pointer.hover_pos())
-        .map(|p| rect.contains(p))
-        .unwrap_or(false);
-    let show_controls = snapshot.paused
-        || !snapshot.has_media
-        || watch.loading_stream
-        || watch.seeking_drag
-        || snapshot.is_audio_only
-        || (pointer_in && watch.last_mouse_move.elapsed() < Duration::from_millis(2800));
-
     if !show_controls {
         return;
     }
 
-    // Barre overlay inférieure
-    let bar_h = 66.0;
-    let bar_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left(), rect.bottom() - bar_h),
-        rect.right_bottom(),
-    );
     ui.painter()
         .rect_filled(bar_rect, CornerRadius::ZERO, Color32::from_black_alpha(190));
 
