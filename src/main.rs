@@ -83,9 +83,10 @@ fn run_self_test() -> i32 {
     )) {
         Ok(page) if !page.videos.is_empty() => {
             println!(
-                "[OK] Recherche YouTube : {} résultats (pagination : {}, 1er : {})",
+                "[OK] Recherche YouTube : {} résultats (pagination : {}, avatar : {}, 1er : {})",
                 page.videos.len(),
                 page.continuation.is_some(),
+                page.videos.iter().any(|v| !v.channel_avatar_url.is_empty()),
                 page.videos[0].title
             );
             let first_id = page.videos[0].id.clone();

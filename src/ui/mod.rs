@@ -49,6 +49,8 @@ pub enum UiAction {
     LoadMoreChannel,
     SelectHomeCategory(usize),
     OpenExternalUrl(String),
+    NavigateBack,
+    NavigateForward,
 }
 
 pub fn format_time(secs: f64) -> String {
@@ -75,6 +77,45 @@ pub fn channel_color(name: &str) -> Color32 {
 
 pub fn draw_avatar(ui: &mut egui::Ui, name: &str, size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let bg = channel_color(name);
+    let initial = name
+        .trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), size * 0.5, bg);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        FontId::proportional(size * 0.48),
+        Color32::WHITE,
+    );
+    resp
+}
+
+pub fn draw_avatar_image(
+    ui: &mut egui::Ui,
+    name: &str,
+    avatar_url: &str,
+    size: f32,
+    thumbnails: &mut crate::thumbnails::ThumbnailCache,
+) -> egui::Response {
+    if !avatar_url.is_empty() {
+        if let Some(tid) = thumbnails.get_or_load_avatar(avatar_url) {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+            ui.painter().image(
+                tid,
+                rect,
+                egui::Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            return resp;
+        }
+    }
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let bg = channel_color(name);
     let initial = name
         .trim()

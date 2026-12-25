@@ -1,8 +1,10 @@
 use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 
 use crate::auth::GoogleAuth;
-use crate::ui::{draw_avatar, draw_yt_logo, process_ram_mb, theme, truncate_text, UiAction};
+use crate::thumbnails::ThumbnailCache;
+use crate::ui::{draw_avatar_image, draw_yt_logo, process_ram_mb, theme, truncate_text, UiAction};
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_topbar(
     ctx: &egui::Context,
     search_query: &mut String,
@@ -10,6 +12,9 @@ pub fn show_topbar(
     focus_search_requested: &mut bool,
     ram_mb_cached: f64,
     auth: &GoogleAuth,
+    can_go_back: bool,
+    can_go_forward: bool,
+    thumbnails: &mut ThumbnailCache,
     actions: &mut Vec<UiAction>,
 ) {
     let frame = Frame::NONE
@@ -28,12 +33,51 @@ pub fn show_topbar(
                 )
                 .fill(egui::Color32::TRANSPARENT)
                 .corner_radius(CornerRadius::same(20))
-                .min_size(Vec2::splat(36.0));
+                .min_size(Vec2::splat(34.0));
                 if ui.add(menu_btn).on_hover_text("Afficher/masquer le menu").clicked() {
                     *sidebar_open = !*sidebar_open;
                 }
 
-                ui.add_space(6.0);
+                // Boutons Précédent / Suivant
+                let back_color = if can_go_back {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_MUTED
+                };
+                let back_btn = egui::Button::new(
+                    RichText::new("←").size(16.0).color(back_color),
+                )
+                .fill(egui::Color32::TRANSPARENT)
+                .corner_radius(CornerRadius::same(16))
+                .min_size(Vec2::splat(28.0));
+                if ui
+                    .add_enabled(can_go_back, back_btn)
+                    .on_hover_text("Précédent (Alt+← / Retour arrière / Bouton souris)")
+                    .clicked()
+                {
+                    actions.push(UiAction::NavigateBack);
+                }
+
+                let fwd_color = if can_go_forward {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_MUTED
+                };
+                let fwd_btn = egui::Button::new(
+                    RichText::new("→").size(16.0).color(fwd_color),
+                )
+                .fill(egui::Color32::TRANSPARENT)
+                .corner_radius(CornerRadius::same(16))
+                .min_size(Vec2::splat(28.0));
+                if ui
+                    .add_enabled(can_go_forward, fwd_btn)
+                    .on_hover_text("Suivant (Alt+→ / Bouton souris)")
+                    .clicked()
+                {
+                    actions.push(UiAction::NavigateForward);
+                }
+
+                ui.add_space(4.0);
 
                 // Logo RustTube
                 let (logo_rect, logo_resp) =
@@ -55,8 +99,8 @@ pub fn show_topbar(
 
                 // Barre de recherche centrée
                 let avail = ui.available_width();
-                let right_reserved = if auth.is_logged_in() { 300.0 } else { 270.0 };
-                let search_width = (avail - right_reserved).clamp(180.0, 560.0);
+                let right_reserved = if auth.is_logged_in() { 320.0 } else { 270.0 };
+                let search_width = (avail - right_reserved).clamp(160.0, 540.0);
                 let side_pad = ((avail - right_reserved - search_width) * 0.5).max(8.0);
                 ui.add_space(side_pad);
 
@@ -71,7 +115,7 @@ pub fn show_topbar(
                     ui.horizontal(|ui| {
                         let edit = egui::TextEdit::singleline(search_query)
                             .hint_text("Rechercher sur YouTube... (/)")
-                            .desired_width((search_width - 74.0).max(80.0))
+                            .desired_width((search_width - 96.0).max(80.0))
                             .frame(false)
                             .font(egui::FontId::proportional(14.5));
                         let resp = ui.add(edit);
@@ -129,17 +173,23 @@ pub fn show_topbar(
 
                     // Bouton Compte Google / YouTube
                     if auth.is_logged_in() {
-                        let name = truncate_text(auth.display_name(), 16);
-                        ui.menu_button(
-                            RichText::new(format!("● {name}"))
+                        let avatar_url = auth
+                            .account_avatar_url
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_string();
+                        let display = auth.display_name().to_string();
+                        let short_name = truncate_text(&display, 16);
+                        let menu_resp = ui.menu_button(
+                            RichText::new(short_name)
                                 .size(12.5)
                                 .color(theme::TEXT_PRIMARY),
                             |ui| {
                                 ui.horizontal(|ui| {
-                                    draw_avatar(ui, auth.display_name(), 28.0);
+                                    draw_avatar_image(ui, &display, &avatar_url, 32.0, thumbnails);
                                     ui.vertical(|ui| {
                                         ui.label(
-                                            RichText::new(auth.display_name())
+                                            RichText::new(&display)
                                                 .strong()
                                                 .color(theme::TEXT_PRIMARY),
                                         );
@@ -175,6 +225,8 @@ pub fn show_topbar(
                                 }
                             },
                         );
+                        let _ = menu_resp;
+                        draw_avatar_image(ui, &display, &avatar_url, 26.0, thumbnails);
                     } else {
                         let login_btn = egui::Button::new(
                             RichText::new("Connexion")
@@ -201,9 +253,9 @@ pub fn show_topbar(
                         process_ram_mb().unwrap_or(0.0)
                     };
                     if ram_val > 0.0 {
-                        let color = if ram_val < 220.0 {
+                        let color = if ram_val < 260.0 {
                             theme::GREEN_OK
-                        } else if ram_val < 400.0 {
+                        } else if ram_val < 480.0 {
                             egui::Color32::from_rgb(245, 190, 50)
                         } else {
                             theme::TEXT_SECONDARY

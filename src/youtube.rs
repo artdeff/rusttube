@@ -30,7 +30,7 @@ fn innertube_context() -> Value {
     json!({
         "client": {
             "clientName": "WEB",
-            "clientVersion": "2.20250101.00.00",
+            "clientVersion": "2.20261222.00.00",
             "hl": "fr",
             "gl": "FR"
         }
@@ -288,6 +288,7 @@ pub async fn fetch_video_details(
     let mut upload_date = String::new();
     let mut channel_name = String::new();
     let mut channel_id = String::new();
+    let mut channel_avatar_url = String::new();
     let mut description = String::new();
     let mut like_count = None;
 
@@ -330,6 +331,15 @@ pub async fn fetch_video_details(
                         {
                             channel_id = id.to_string();
                         }
+                        if let Some(av) = owner
+                            .pointer("/thumbnail/thumbnails")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| arr.last())
+                            .and_then(|t| t.get("url"))
+                            .and_then(|u| u.as_str())
+                        {
+                            channel_avatar_url = av.to_string();
+                        }
                     }
                 }
                 if description.is_empty() {
@@ -356,6 +366,7 @@ pub async fn fetch_video_details(
             views_text,
             published_text: upload_date.clone(),
             thumbnail_url: format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg"),
+            channel_avatar_url,
             description: description.clone(),
         },
         description,
@@ -416,6 +427,19 @@ pub async fn resolve_stream(
         ytdlp_path.trim()
     };
     let url = format!("https://www.youtube.com/watch?v={video_id}");
+
+    // Voie rapide (~2x plus rapide) : client visionos + sortie `-g` sans dump JSON complet
+    if let Ok(fast) = resolve_stream_fast_visionos(
+        bin,
+        &url,
+        quality,
+        cookies_file,
+        cookies_from_browser,
+    )
+    .await
+    {
+        return Ok(fast);
+    }
 
     let mut cmd = Command::new(bin);
     cmd.args([
@@ -557,6 +581,72 @@ fn format_upload_date(raw: &str) -> String {
     }
 }
 
+async fn resolve_stream_fast_visionos(
+    bin: &str,
+    url: &str,
+    quality: QualityPreset,
+    cookies_file: Option<&Path>,
+    cookies_from_browser: Option<&str>,
+) -> Result<StreamInfo> {
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "--no-playlist",
+        "--no-warnings",
+        "--extractor-args",
+        "youtube:player_client=visionos",
+        "-g",
+        "-f",
+        quality.ytdlp_format(),
+    ]);
+    if let Some(cf) = cookies_file.filter(|p| p.exists()) {
+        cmd.args(["--cookies", &cf.to_string_lossy()]);
+    } else if let Some(browser) = cookies_from_browser {
+        let b = browser.trim();
+        if !b.is_empty() {
+            cmd.args(["--cookies-from-browser", b]);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    cmd.args(["--compat-options", "no-certifi"]);
+    cmd.arg(url);
+    if let Some(ca_path) = crate::certs::ensure_system_ca_bundle() {
+        cmd.env("SSL_CERT_FILE", &ca_path);
+        cmd.env("REQUESTS_CA_BUNDLE", &ca_path);
+    }
+    hide_console(&mut cmd);
+
+    let output = cmd.output().await?;
+    if !output.status.success() {
+        anyhow::bail!("visionos fast-path failed");
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let urls: Vec<String> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("https://") || l.starts_with("http://"))
+        .map(str::to_string)
+        .collect();
+    if urls.is_empty() {
+        anyhow::bail!("visionos fast-path returned no URLs");
+    }
+
+    let video_url = urls[0].clone();
+    let audio_url = urls.get(1).cloned();
+
+    Ok(StreamInfo {
+        video_url,
+        audio_url,
+        title: String::new(),
+        channel_name: String::new(),
+        channel_id: String::new(),
+        duration_secs: None,
+        description: String::new(),
+        upload_date: String::new(),
+        thumbnail_url: String::new(),
+        audio_only: quality.is_audio_only(),
+    })
+}
+
 async fn ytdlp_search(query: &str, ytdlp_path: &str, limit: usize) -> Result<Vec<VideoItem>> {
     let target = format!("ytsearch{limit}:{query}");
     ytdlp_flat_playlist(&target, ytdlp_path, limit).await
@@ -632,6 +722,7 @@ async fn ytdlp_flat_playlist(target: &str, ytdlp_path: &str, limit: usize) -> Re
                 views_text,
                 published_text: String::new(),
                 thumbnail_url,
+                channel_avatar_url: String::new(),
                 description: String::new(),
             });
         }
@@ -816,6 +907,7 @@ pub fn parse_youtube_rss(
                             views_text: views_text.clone(),
                             published_text: published.clone(),
                             thumbnail_url: thumb,
+                            channel_avatar_url: String::new(),
                             description: String::new(),
                         });
                     }
@@ -1085,6 +1177,15 @@ fn parse_lockup_view_model(l: &Value) -> Option<VideoItem> {
         .unwrap_or("")
         .to_string();
 
+    let channel_avatar_url = l
+        .pointer("/metadata/lockupMetadataViewModel/image/decoratedAvatarViewModel/avatar/avatarViewModel/image/sources")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|s| s.get("url"))
+        .and_then(|u| u.as_str())
+        .unwrap_or("")
+        .to_string();
+
     Some(VideoItem {
         id,
         title,
@@ -1095,6 +1196,7 @@ fn parse_lockup_view_model(l: &Value) -> Option<VideoItem> {
         views_text,
         published_text,
         thumbnail_url,
+        channel_avatar_url,
         description: String::new(),
     })
 }
@@ -1164,6 +1266,16 @@ fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
         .map(str::to_string)
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"));
 
+    let channel_avatar_url = r
+        .pointer("/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/thumbnail/thumbnails")
+        .or_else(|| r.pointer("/channelThumbnail/thumbnails"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(|u| u.as_str())
+        .unwrap_or("")
+        .to_string();
+
     Some(VideoItem {
         id,
         title,
@@ -1174,6 +1286,7 @@ fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
         views_text,
         published_text,
         thumbnail_url,
+        channel_avatar_url,
         description: String::new(),
     })
 }
@@ -1290,7 +1403,14 @@ mod tests {
                             },
                             "lengthText": { "simpleText": "12:34" },
                             "shortViewCountText": { "simpleText": "15 k vues" },
-                            "publishedTimeText": { "simpleText": "il y a 2 jours" }
+                            "publishedTimeText": { "simpleText": "il y a 2 jours" },
+                            "channelThumbnailSupportedRenderers": {
+                                "channelThumbnailWithLinkRenderer": {
+                                    "thumbnail": {
+                                        "thumbnails": [{ "url": "https://yt3.ggpht.com/avatar_vr.jpg" }]
+                                    }
+                                }
+                            }
                         }
                     }
                 ]
@@ -1303,6 +1423,7 @@ mod tests {
         assert_eq!(items[0].title, "Découvrir egui en Rust");
         assert_eq!(items[0].duration_secs, Some(754.0));
         assert_eq!(items[0].channel_id, "UC1234567890123456789012");
+        assert_eq!(items[0].channel_avatar_url, "https://yt3.ggpht.com/avatar_vr.jpg");
     }
 
     #[test]
@@ -1336,6 +1457,13 @@ mod tests {
                                 "title": { "content": "RUST Full Course" },
                                 "image": {
                                     "decoratedAvatarViewModel": {
+                                        "avatar": {
+                                            "avatarViewModel": {
+                                                "image": {
+                                                    "sources": [{ "url": "https://yt3.ggpht.com/avatar_lockup.jpg" }]
+                                                }
+                                            }
+                                        },
                                         "rendererContext": {
                                             "commandContext": {
                                                 "onTap": {
@@ -1378,6 +1506,7 @@ mod tests {
         assert_eq!(items[0].title, "RUST Full Course");
         assert_eq!(items[0].channel_name, "Cloud X Berry");
         assert_eq!(items[0].channel_id, "UCabcdefghijklmnopqrstuv");
+        assert_eq!(items[0].channel_avatar_url, "https://yt3.ggpht.com/avatar_lockup.jpg");
         assert_eq!(items[0].duration_text, "4:33:15");
         assert_eq!(items[0].views_text, "62 k vues");
         assert_eq!(items[0].published_text, "il y a 9 jours");

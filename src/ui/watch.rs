@@ -7,7 +7,7 @@ use crate::sponsorblock;
 use crate::storage::Storage;
 use crate::thumbnails::ThumbnailCache;
 use crate::ui::video_grid::show_compact_video_row;
-use crate::ui::{draw_avatar, format_time, theme, UiAction};
+use crate::ui::{draw_avatar_image, format_time, theme, UiAction};
 
 pub struct WatchViewState {
     pub current_video: Option<VideoItem>,
@@ -90,7 +90,7 @@ pub fn show_watch_page(
                         ui, rect, watch, player, snapshot, thumbnails, storage, actions,
                     );
                     ui.add_space(12.0);
-                    render_video_info(ui, watch, storage, actions);
+                    render_video_info(ui, watch, thumbnails, storage, actions);
                 },
             );
 
@@ -115,7 +115,7 @@ pub fn show_watch_page(
                     ui, rect, watch, player, snapshot, thumbnails, storage, actions,
                 );
                 ui.add_space(12.0);
-                render_video_info(ui, watch, storage, actions);
+                render_video_info(ui, watch, thumbnails, storage, actions);
                 ui.add_space(18.0);
                 ui.separator();
                 ui.add_space(10.0);
@@ -577,6 +577,7 @@ fn ctrl_btn(ui: &mut egui::Ui, icon: &str, tooltip: &str) -> egui::Response {
 fn render_video_info(
     ui: &mut egui::Ui,
     watch: &mut WatchViewState,
+    thumbnails: &mut ThumbnailCache,
     storage: &Storage,
     actions: &mut Vec<UiAction>,
 ) {
@@ -610,11 +611,17 @@ fn render_video_info(
         .filter(|d| !d.video.channel_name.is_empty())
         .map(|d| d.video.channel_name.as_str())
         .unwrap_or(&video.channel_name);
+    let channel_avatar = watch
+        .details
+        .as_ref()
+        .filter(|d| !d.video.channel_avatar_url.is_empty())
+        .map(|d| d.video.channel_avatar_url.as_str())
+        .unwrap_or(&video.channel_avatar_url);
     let is_sub = storage.is_subscribed(channel_id);
 
     ui.horizontal(|ui| {
-        if !channel_name.is_empty() {
-            let av = draw_avatar(ui, channel_name, 38.0);
+        if !channel_name.is_empty() || !channel_avatar.is_empty() {
+            let av = draw_avatar_image(ui, channel_name, channel_avatar, 38.0, thumbnails);
             if !channel_id.is_empty()
                 && av.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
             {

@@ -3,7 +3,7 @@ use eframe::egui::{self, CornerRadius, Frame, RichText, Stroke, Vec2};
 use crate::models::VideoItem;
 use crate::storage::Storage;
 use crate::thumbnails::ThumbnailCache;
-use crate::ui::{draw_avatar, theme, truncate_text, UiAction};
+use crate::ui::{draw_avatar_image, theme, truncate_text, UiAction};
 
 pub fn show_video_grid(
     ui: &mut egui::Ui,
@@ -163,8 +163,14 @@ pub fn show_video_card(
             ui.add_space(6.0);
             let mut open_from_title = false;
             ui.horizontal_top(|ui| {
-                if !video.channel_name.is_empty() {
-                    let av = draw_avatar(ui, &video.channel_name, 32.0);
+                if !video.channel_name.is_empty() || !video.channel_avatar_url.is_empty() {
+                    let av = draw_avatar_image(
+                        ui,
+                        &video.channel_name,
+                        &video.channel_avatar_url,
+                        32.0,
+                        thumbnails,
+                    );
                     if !video.channel_id.is_empty()
                         && av.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
                     {

@@ -388,8 +388,10 @@ impl VideoPlayer {
         let _ = lib.set_opt(handle, "vo", "libmpv");
         let _ = lib.set_opt(handle, "hwdec", hwdec);
         let _ = lib.set_opt(handle, "cache", "yes");
-        let _ = lib.set_opt(handle, "demuxer-max-bytes", "24MiB");
-        let _ = lib.set_opt(handle, "demuxer-max-back-bytes", "8MiB");
+        let _ = lib.set_opt(handle, "demuxer-max-bytes", "12MiB");
+        let _ = lib.set_opt(handle, "demuxer-max-back-bytes", "4MiB");
+        let _ = lib.set_opt(handle, "cache-secs", "12");
+        let _ = lib.set_opt(handle, "vd-lavc-threads", "2");
         let _ = lib.set_opt(handle, "audio-display", "no");
         let _ = lib.set_opt(handle, "ytdl", "no");
         let _ = lib.set_opt(handle, "keep-open", "yes");

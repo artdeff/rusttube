@@ -12,6 +12,8 @@ pub struct VideoItem {
     pub views_text: String,
     pub published_text: String,
     pub thumbnail_url: String,
+    #[serde(default)]
+    pub channel_avatar_url: String,
     pub description: String,
 }
 
@@ -71,7 +73,7 @@ pub struct StreamInfo {
     pub audio_only: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum QualityPreset {
     Best,
     P2160,

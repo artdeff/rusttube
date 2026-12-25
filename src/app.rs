@@ -1,7 +1,7 @@
 use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 use eframe::glow;
 use reqwest::Client;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -59,7 +59,10 @@ enum AsyncEvent {
         result: Result<Vec<SponsorSegment>, String>,
     },
     YtdlpVersionChecked(Result<String, String>),
-    GoogleLoginCompleted(Result<(String, String), String>),
+    GoogleLoginCompleted {
+        source: Option<String>,
+        result: Result<(String, String, String), String>,
+    },
     GoogleSubscriptionsSynced(Result<Vec<(String, String)>, String>),
 }
 
@@ -74,9 +77,13 @@ pub struct RustTubeApp {
     thumbnails: ThumbnailCache,
 
     route: AppRoute,
+    nav_back: Vec<AppRoute>,
+    nav_forward: Vec<AppRoute>,
     sidebar_open: bool,
     search_query: String,
     focus_search_requested: bool,
+
+    stream_cache: HashMap<(String, QualityPreset), (StreamInfo, Instant)>,
 
     home_category_idx: usize,
     home_videos: Vec<VideoItem>,
@@ -158,9 +165,12 @@ impl RustTubeApp {
             player,
             thumbnails,
             route: AppRoute::Home,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
             sidebar_open: true,
             search_query: String::new(),
             focus_search_requested: false,
+            stream_cache: HashMap::new(),
             home_category_idx: 0,
             home_videos: Vec::new(),
             home_continuation: None,
@@ -211,6 +221,71 @@ impl RustTubeApp {
         self.status_banner = Some((msg.into(), Instant::now()));
     }
 
+    fn push_route(&mut self, next: AppRoute) {
+        if self.route != next {
+            let prev = std::mem::replace(&mut self.route, next);
+            self.nav_back.push(prev);
+            if self.nav_back.len() > 50 {
+                self.nav_back.remove(0);
+            }
+            self.nav_forward.clear();
+        }
+    }
+
+    fn go_back(&mut self, ctx: &egui::Context) {
+        if let Some(target) = self.nav_back.pop() {
+            self.exit_fullscreen_if_needed(ctx);
+            let cur = std::mem::replace(&mut self.route, target.clone());
+            self.nav_forward.push(cur);
+            if self.nav_forward.len() > 50 {
+                self.nav_forward.remove(0);
+            }
+            self.hydrate_route_if_needed(&target);
+        }
+    }
+
+    fn go_forward(&mut self, ctx: &egui::Context) {
+        if let Some(target) = self.nav_forward.pop() {
+            self.exit_fullscreen_if_needed(ctx);
+            let cur = std::mem::replace(&mut self.route, target.clone());
+            self.nav_back.push(cur);
+            if self.nav_back.len() > 50 {
+                self.nav_back.remove(0);
+            }
+            self.hydrate_route_if_needed(&target);
+        }
+    }
+
+    fn hydrate_route_if_needed(&mut self, target: &AppRoute) {
+        match target {
+            AppRoute::Home => {
+                if self.home_videos.is_empty() && !self.home_loading {
+                    self.load_home(false);
+                }
+            }
+            AppRoute::Search(q) => {
+                self.search_query = q.clone();
+                if self.search_videos.is_empty() && !self.search_loading {
+                    self.run_search_internal(q.clone(), false);
+                }
+            }
+            AppRoute::Channel { id, name } => {
+                if self.channel_videos.is_empty() && !self.channel_loading {
+                    self.open_channel_internal(id.clone(), name.clone(), false);
+                }
+            }
+            AppRoute::Subscriptions => {
+                if self.subs_feed.is_empty()
+                    && !self.storage.subscriptions.is_empty()
+                    && !self.subs_loading
+                {
+                    self.refresh_subscriptions();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn refresh_account_info(&self) {
         let client = self.http.clone();
         let auth = self.auth.clone();
@@ -219,7 +294,12 @@ impl RustTubeApp {
             let res = auth::fetch_account_info(&client, &auth)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(AsyncEvent::GoogleLoginCompleted(res)).await;
+            let _ = tx
+                .send(AsyncEvent::GoogleLoginCompleted {
+                    source: None,
+                    result: res,
+                })
+                .await;
         });
     }
 
@@ -272,13 +352,19 @@ impl RustTubeApp {
     }
 
     fn run_search(&mut self, query: String, append: bool) {
+        if !append {
+            self.push_route(AppRoute::Search(query.clone()));
+        }
+        self.run_search_internal(query, append);
+    }
+
+    fn run_search_internal(&mut self, query: String, append: bool) {
         let continuation = if append {
             match self.search_continuation.clone() {
                 Some(tok) => Some(tok),
                 None => return,
             }
         } else {
-            self.route = AppRoute::Search(query.clone());
             self.search_videos.clear();
             self.search_continuation = None;
             None
@@ -320,16 +406,22 @@ impl RustTubeApp {
     }
 
     fn open_channel(&mut self, channel_id: String, channel_name: String, append: bool) {
+        if !append {
+            self.push_route(AppRoute::Channel {
+                id: channel_id.clone(),
+                name: channel_name.clone(),
+            });
+        }
+        self.open_channel_internal(channel_id, channel_name, append);
+    }
+
+    fn open_channel_internal(&mut self, channel_id: String, _channel_name: String, append: bool) {
         let continuation = if append {
             match self.channel_continuation.clone() {
                 Some(tok) => Some(tok),
                 None => return,
             }
         } else {
-            self.route = AppRoute::Channel {
-                id: channel_id.clone(),
-                name: channel_name,
-            };
             self.channel_videos.clear();
             self.channel_continuation = None;
             None
@@ -395,23 +487,44 @@ impl RustTubeApp {
 
     fn login_from_browser(&mut self, browser: String) {
         self.login_busy = true;
-        self.login_status = Some(format!("Extraction de la session depuis {browser}..."));
+        self.login_status = Some(format!(
+            "Recherche de la session YouTube dans {browser} (et ses containers)..."
+        ));
         let ytdlp = self.storage.settings.ytdlp_path.clone();
         let cookies_path = self.auth.cookies_path.clone();
         let client = self.http.clone();
         let tx = self.event_tx.clone();
         self.rt.spawn(async move {
             match auth::extract_cookies_from_browser(&ytdlp, &browser, &cookies_path).await {
-                Ok(()) => {
-                    let temp_auth = GoogleAuth::load(cookies_path.parent().unwrap_or(&cookies_path));
-                    let info = auth::fetch_account_info(&client, &temp_auth)
-                        .await
-                        .unwrap_or_else(|_| ("Compte Google".to_string(), String::new()));
-                    let _ = tx.send(AsyncEvent::GoogleLoginCompleted(Ok(info))).await;
+                Ok(source_label) => {
+                    let temp_auth =
+                        GoogleAuth::load(cookies_path.parent().unwrap_or(&cookies_path));
+                    match auth::fetch_account_info(&client, &temp_auth).await {
+                        Ok(info) => {
+                            let _ = tx
+                                .send(AsyncEvent::GoogleLoginCompleted {
+                                    source: Some(source_label),
+                                    result: Ok(info),
+                                })
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&cookies_path);
+                            let _ = tx
+                                .send(AsyncEvent::GoogleLoginCompleted {
+                                    source: Some(source_label),
+                                    result: Err(e.to_string()),
+                                })
+                                .await;
+                        }
+                    }
                 }
                 Err(e) => {
                     let _ = tx
-                        .send(AsyncEvent::GoogleLoginCompleted(Err(e.to_string())))
+                        .send(AsyncEvent::GoogleLoginCompleted {
+                            source: None,
+                            result: Err(e.to_string()),
+                        })
                         .await;
                 }
             }
@@ -441,7 +554,7 @@ impl RustTubeApp {
         let video_id = video.id.clone();
         let resume_secs = resume_override.or_else(|| self.storage.get_resume_position(&video_id));
 
-        self.route = AppRoute::Watch(video_id.clone());
+        self.push_route(AppRoute::Watch(video_id.clone()));
         self.watch.current_video = Some(video.clone());
         self.watch.details = None;
         self.watch.loading_stream = true;
@@ -503,6 +616,17 @@ impl RustTubeApp {
         quality: QualityPreset,
         resume_secs: Option<f64>,
     ) {
+        // Cache mémoire des flux (0 ms à la réouverture pendant 30 min)
+        let cache_key = (video_id.clone(), quality);
+        if let Some((cached, at)) = self.stream_cache.get(&cache_key) {
+            if at.elapsed() < Duration::from_secs(30 * 60) {
+                self.watch.loading_stream = false;
+                self.watch.stream_error = None;
+                self.player.load_stream(cached, resume_secs);
+                return;
+            }
+        }
+
         self.stream_generation = self.stream_generation.wrapping_add(1);
         let gen = self.stream_generation;
         self.watch.loading_stream = true;
@@ -701,6 +825,20 @@ impl RustTubeApp {
                                     }
                                 }
                             }
+                            if self.stream_cache.len() >= 30 {
+                                if let Some(oldest_key) = self
+                                    .stream_cache
+                                    .iter()
+                                    .min_by_key(|(_, (_, t))| *t)
+                                    .map(|(k, _)| k.clone())
+                                {
+                                    self.stream_cache.remove(&oldest_key);
+                                }
+                            }
+                            self.stream_cache.insert(
+                                (video_id.clone(), self.watch.current_quality),
+                                (stream.clone(), Instant::now()),
+                            );
                             self.player.load_stream(&stream, resume_secs);
                             self.watch.stream_error = None;
                         }
@@ -728,6 +866,12 @@ impl RustTubeApp {
                                 if vid.channel_name.is_empty() && !details.video.channel_name.is_empty() {
                                     vid.channel_name = details.video.channel_name.clone();
                                 }
+                                if vid.channel_avatar_url.is_empty()
+                                    && !details.video.channel_avatar_url.is_empty()
+                                {
+                                    vid.channel_avatar_url =
+                                        details.video.channel_avatar_url.clone();
+                                }
                             }
                             self.watch.details = Some(details);
                         }
@@ -752,10 +896,10 @@ impl RustTubeApp {
                         Err(e) => format!("Introuvable ({e})"),
                     };
                 }
-                AsyncEvent::GoogleLoginCompleted(res) => {
+                AsyncEvent::GoogleLoginCompleted { source, result } => {
                     self.login_busy = false;
-                    match res {
-                        Ok((name, handle)) => {
+                    match result {
+                        Ok((name, handle, avatar_url)) => {
                             let was_open = self.login_modal_open;
                             self.auth.reload_from_disk();
                             if !name.is_empty() {
@@ -764,11 +908,17 @@ impl RustTubeApp {
                             if !handle.is_empty() {
                                 self.auth.account_handle = Some(handle);
                             }
+                            if !avatar_url.is_empty() {
+                                self.auth.account_avatar_url = Some(avatar_url);
+                            }
                             self.login_status = None;
                             if was_open {
                                 self.login_modal_open = false;
+                                let src = source
+                                    .map(|s| format!(" via {s}"))
+                                    .unwrap_or_default();
                                 self.set_banner(format!(
-                                    "Connecté en tant que {} !",
+                                    "Connecté en tant que {}{src} !",
                                     self.auth.display_name()
                                 ));
                                 self.load_home(false);
@@ -776,6 +926,7 @@ impl RustTubeApp {
                             }
                         }
                         Err(e) => {
+                            self.auth.reload_from_disk();
                             if self.login_modal_open {
                                 self.login_status = Some(format!("Erreur : {e}"));
                             }
@@ -803,7 +954,29 @@ impl RustTubeApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Boutons latéraux de souris (Précédent / Suivant) actifs partout
+        let (mouse_back, mouse_fwd, alt_back, alt_fwd) = ctx.input(|i| {
+            (
+                i.pointer.button_pressed(egui::PointerButton::Extra1),
+                i.pointer.button_pressed(egui::PointerButton::Extra2),
+                i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft),
+                i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight),
+            )
+        });
+        if mouse_back || alt_back {
+            self.go_back(ctx);
+            return;
+        }
+        if mouse_fwd || alt_fwd {
+            self.go_forward(ctx);
+            return;
+        }
+
         if ctx.wants_keyboard_input() || self.login_modal_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Backspace)) {
+            self.go_back(ctx);
             return;
         }
         let is_watch = matches!(self.route, AppRoute::Watch(_));
@@ -818,10 +991,10 @@ impl RustTubeApp {
             if i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::K) {
                 self.player.toggle_pause();
             }
-            if i.key_pressed(egui::Key::ArrowLeft) {
+            if i.key_pressed(egui::Key::ArrowLeft) && !i.modifiers.alt {
                 self.player.seek_relative(-5.0);
             }
-            if i.key_pressed(egui::Key::ArrowRight) {
+            if i.key_pressed(egui::Key::ArrowRight) && !i.modifiers.alt {
                 self.player.seek_relative(5.0);
             }
             if i.key_pressed(egui::Key::J) {
@@ -865,14 +1038,14 @@ impl RustTubeApp {
             match action {
                 UiAction::NavigateHome => {
                     self.exit_fullscreen_if_needed(ctx);
-                    self.route = AppRoute::Home;
+                    self.push_route(AppRoute::Home);
                     if self.home_videos.is_empty() && !self.home_loading {
                         self.load_home(false);
                     }
                 }
                 UiAction::NavigateSubscriptions => {
                     self.exit_fullscreen_if_needed(ctx);
-                    self.route = AppRoute::Subscriptions;
+                    self.push_route(AppRoute::Subscriptions);
                     if self.subs_feed.is_empty()
                         && !self.storage.subscriptions.is_empty()
                         && !self.subs_loading
@@ -882,11 +1055,17 @@ impl RustTubeApp {
                 }
                 UiAction::NavigateHistory => {
                     self.exit_fullscreen_if_needed(ctx);
-                    self.route = AppRoute::History;
+                    self.push_route(AppRoute::History);
                 }
                 UiAction::NavigateSettings => {
                     self.exit_fullscreen_if_needed(ctx);
-                    self.route = AppRoute::Settings;
+                    self.push_route(AppRoute::Settings);
+                }
+                UiAction::NavigateBack => {
+                    self.go_back(ctx);
+                }
+                UiAction::NavigateForward => {
+                    self.go_forward(ctx);
                 }
                 UiAction::Search(q) => {
                     self.exit_fullscreen_if_needed(ctx);
@@ -1025,7 +1204,8 @@ impl RustTubeApp {
                 }
                 UiAction::RestoreWatch => {
                     if let Some(video) = &self.watch.current_video {
-                        self.route = AppRoute::Watch(video.id.clone());
+                        let id = video.id.clone();
+                        self.push_route(AppRoute::Watch(id));
                     }
                 }
                 UiAction::CloseMiniPlayer => {
@@ -1353,6 +1533,9 @@ impl eframe::App for RustTubeApp {
                 &mut self.focus_search_requested,
                 self.ram_mb_cached,
                 &self.auth,
+                !self.nav_back.is_empty(),
+                !self.nav_forward.is_empty(),
+                &mut self.thumbnails,
                 &mut actions,
             );
 
