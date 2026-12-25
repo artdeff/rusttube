@@ -205,6 +205,30 @@ pub fn show_topbar(
                                     });
                                 });
                                 ui.separator();
+                                ui.label(
+                                    RichText::new("Compte Google actif :")
+                                        .size(11.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                ui.horizontal(|ui| {
+                                    for idx in 0u8..3u8 {
+                                        let active = auth.auth_user == idx;
+                                        let lbl = format!("#{}", idx + 1);
+                                        if ui
+                                            .selectable_label(active, lbl)
+                                            .on_hover_text(format!(
+                                                "Utiliser le compte Google #{} (AuthUser={idx})",
+                                                idx + 1
+                                            ))
+                                            .clicked()
+                                            && !active
+                                        {
+                                            actions.push(UiAction::SetAuthUser(idx));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                                ui.separator();
                                 if ui.button("Synchroniser mes abonnements Google").clicked() {
                                     actions.push(UiAction::SyncGoogleSubscriptions);
                                     ui.close_menu();

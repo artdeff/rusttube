@@ -22,6 +22,8 @@ pub fn configure_fonts(ctx: &egui::Context) {
             ("segoe_ui", "C:\\Windows\\Fonts\\segoeui.ttf"),
             ("segoe_sym", "C:\\Windows\\Fonts\\seguisym.ttf"),
             ("segoe_emoji", "C:\\Windows\\Fonts\\seguiemj.ttf"),
+            ("yu_gothic", "C:\\Windows\\Fonts\\YuGothR.ttc"),
+            ("malgun", "C:\\Windows\\Fonts\\malgun.ttf"),
         ];
 
         let mut loaded_primary = false;

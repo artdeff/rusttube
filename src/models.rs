@@ -198,6 +198,7 @@ pub struct AppSettings {
     pub ytdlp_path: String,
     pub libmpv_path: String,
     pub cookies_from_browser: Option<String>,
+    pub google_auth_user: u8,
 }
 
 impl Default for AppSettings {
@@ -218,6 +219,7 @@ impl Default for AppSettings {
             ytdlp_path: "yt-dlp".to_string(),
             libmpv_path: String::new(),
             cookies_from_browser: None,
+            google_auth_user: 0,
         }
     }
 }

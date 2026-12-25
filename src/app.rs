@@ -114,6 +114,7 @@ pub struct RustTubeApp {
     login_modal_open: bool,
     login_busy: bool,
     login_status: Option<String>,
+    zen_choices: Vec<(String, String)>,
 
     watch: WatchViewState,
     stream_generation: u64,
@@ -137,7 +138,7 @@ impl RustTubeApp {
         let http = youtube::build_http_client();
         let (event_tx, event_rx) = mpsc::channel(64);
         let storage = Storage::load();
-        let auth = GoogleAuth::load(&storage.data_dir);
+        let auth = GoogleAuth::load(&storage.data_dir, storage.settings.google_auth_user);
 
         let custom_lib = if storage.settings.libmpv_path.trim().is_empty() {
             None
@@ -195,6 +196,7 @@ impl RustTubeApp {
             login_modal_open: false,
             login_busy: false,
             login_status: None,
+            zen_choices: auth::list_zen_login_choices(),
             watch,
             stream_generation: 0,
             skipped_segments: HashSet::new(),
@@ -492,13 +494,16 @@ impl RustTubeApp {
         ));
         let ytdlp = self.storage.settings.ytdlp_path.clone();
         let cookies_path = self.auth.cookies_path.clone();
+        let auth_user = self.auth.auth_user;
         let client = self.http.clone();
         let tx = self.event_tx.clone();
         self.rt.spawn(async move {
             match auth::extract_cookies_from_browser(&ytdlp, &browser, &cookies_path).await {
                 Ok(source_label) => {
-                    let temp_auth =
-                        GoogleAuth::load(cookies_path.parent().unwrap_or(&cookies_path));
+                    let temp_auth = GoogleAuth::load(
+                        cookies_path.parent().unwrap_or(&cookies_path),
+                        auth_user,
+                    );
                     match auth::fetch_account_info(&client, &temp_auth).await {
                         Ok(info) => {
                             let _ = tx
@@ -1216,8 +1221,20 @@ impl RustTubeApp {
                     self.watch.sponsor_segments.clear();
                 }
                 UiAction::OpenLoginModal => {
+                    self.zen_choices = auth::list_zen_login_choices();
                     self.login_modal_open = true;
                     self.login_status = None;
+                }
+                UiAction::SetAuthUser(idx) => {
+                    self.auth.auth_user = idx;
+                    self.storage.settings.google_auth_user = idx;
+                    self.storage.save_settings();
+                    if self.auth.is_logged_in() {
+                        self.set_banner(format!("Bascule sur le compte Google #{}...", idx + 1));
+                        self.refresh_account_info();
+                        self.load_home(false);
+                        self.sync_google_subscriptions();
+                    }
                 }
                 UiAction::LoginFromBrowser(browser) => {
                     self.login_from_browser(browser);
@@ -1309,8 +1326,19 @@ impl RustTubeApp {
                 );
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
+                    for (id, label) in &self.zen_choices {
+                        let btn = egui::Button::new(
+                            RichText::new(label).color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_CHIP)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(16))
+                        .min_size(Vec2::new(108.0, 32.0));
+                        if ui.add_enabled(!self.login_busy, btn).clicked() {
+                            actions.push(UiAction::LoginFromBrowser(id.clone()));
+                        }
+                    }
                     for (id, label) in [
-                        ("zen", "Zen Browser"),
                         ("firefox", "Firefox"),
                         ("edge", "Edge"),
                         ("chrome", "Chrome"),
@@ -1326,6 +1354,23 @@ impl RustTubeApp {
                         .min_size(Vec2::new(78.0, 32.0));
                         if ui.add_enabled(!self.login_busy, btn).clicked() {
                             actions.push(UiAction::LoginFromBrowser(id.to_string()));
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Compte Google (si plusieurs connectés) :")
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    for idx in 0u8..3u8 {
+                        let active = self.auth.auth_user == idx;
+                        if ui.selectable_label(active, format!("#{}", idx + 1)).clicked() {
+                            self.auth.auth_user = idx;
+                            self.storage.settings.google_auth_user = idx;
+                            self.storage.save_settings();
                         }
                     }
                 });

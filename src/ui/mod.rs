@@ -51,6 +51,7 @@ pub enum UiAction {
     OpenExternalUrl(String),
     NavigateBack,
     NavigateForward,
+    SetAuthUser(u8),
 }
 
 pub fn format_time(secs: f64) -> String {

@@ -26,13 +26,15 @@ pub struct GoogleAuth {
     pub account_name: Option<String>,
     pub account_handle: Option<String>,
     pub account_avatar_url: Option<String>,
+    pub auth_user: u8,
 }
 
 impl GoogleAuth {
-    pub fn load(data_dir: &Path) -> Self {
+    pub fn load(data_dir: &Path, auth_user: u8) -> Self {
         let cookies_path = data_dir.join("cookies.txt");
         let mut auth = Self {
             cookies_path,
+            auth_user,
             ..Default::default()
         };
         let _ = auth.reload_from_disk();
@@ -121,7 +123,7 @@ impl GoogleAuth {
         req.header("Cookie", cookie)
             .header("Authorization", auth_parts.join(" "))
             .header("X-Origin", origin)
-            .header("X-Goog-AuthUser", "0")
+            .header("X-Goog-AuthUser", self.auth_user.to_string())
     }
 }
 
@@ -314,66 +316,107 @@ fn find_default_firefox_profile() -> Option<PathBuf> {
     None
 }
 
+fn find_zen_profile() -> Option<PathBuf> {
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let base = PathBuf::from(appdata);
+            search_dirs.push(base.join("zen").join("Profiles"));
+            search_dirs.push(base.join("Zen Browser").join("Profiles"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            search_dirs.push(PathBuf::from(home).join(".zen"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            search_dirs.push(
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("zen")
+                    .join("Profiles"),
+            );
+        }
+    }
+
+    for dir in &search_dirs {
+        if let Some(profile) = find_zen_profile_in_dir(dir) {
+            return Some(profile);
+        }
+    }
+    None
+}
+
+/// Retourne la liste des boutons de connexion Zen Browser (space par défaut + chaque container public).
+pub fn list_zen_login_choices() -> Vec<(String, String)> {
+    let Some(profile) = find_zen_profile() else {
+        return vec![("zen".to_string(), "Zen Browser".to_string())];
+    };
+    let mut choices = vec![("zen::none".to_string(), "Zen (Par défaut)".to_string())];
+    for c in list_firefox_containers(&profile) {
+        choices.push((format!("zen::{c}"), format!("Zen ({c})")));
+    }
+    choices
+}
+
 fn resolve_browser_specs(browser: &str) -> Result<Vec<(String, String)>> {
+    if let Some(container) = browser.strip_prefix("zen::") {
+        let profile = find_zen_profile().ok_or_else(|| {
+            anyhow!(
+                "Aucun profil Zen Browser contenant cookies.sqlite n'a été trouvé. Vérifiez que Zen Browser a déjà été lancé ou importez un fichier cookies.txt."
+            )
+        })?;
+        let label = if container == "none" {
+            "Zen (Par défaut)".to_string()
+        } else {
+            format!("Zen ({container})")
+        };
+        return Ok(vec![(
+            label,
+            format!("firefox:{}::{container}", profile.to_string_lossy()),
+        )]);
+    }
+
     if browser.eq_ignore_ascii_case("zen") {
-        let mut search_dirs: Vec<PathBuf> = Vec::new();
-        #[cfg(target_os = "windows")]
-        {
-            if let Some(appdata) = std::env::var_os("APPDATA") {
-                let base = PathBuf::from(appdata);
-                search_dirs.push(base.join("zen").join("Profiles"));
-                search_dirs.push(base.join("Zen Browser").join("Profiles"));
-            }
+        let profile = find_zen_profile().ok_or_else(|| {
+            anyhow!(
+                "Aucun profil Zen Browser contenant cookies.sqlite n'a été trouvé. Vérifiez que Zen Browser a déjà été lancé ou importez un fichier cookies.txt."
+            )
+        })?;
+        let mut specs = vec![(
+            "Zen (Par défaut)".to_string(),
+            format!("firefox:{}::none", profile.to_string_lossy()),
+        )];
+        for c in list_firefox_containers(&profile) {
+            specs.push((
+                format!("Zen ({c})"),
+                format!("firefox:{}::{c}", profile.to_string_lossy()),
+            ));
         }
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(home) = std::env::var_os("HOME") {
-                search_dirs.push(PathBuf::from(home).join(".zen"));
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(home) = std::env::var_os("HOME") {
-                search_dirs.push(
-                    PathBuf::from(home)
-                        .join("Library")
-                        .join("Application Support")
-                        .join("zen")
-                        .join("Profiles"),
-                );
-            }
-        }
-
-        for dir in &search_dirs {
-            if let Some(profile) = find_zen_profile_in_dir(dir) {
-                let mut specs = vec![(
-                    "Zen (défaut)".to_string(),
-                    format!("firefox:{}", profile.to_string_lossy()),
-                )];
-                for c in list_firefox_containers(&profile) {
-                    specs.push((
-                        format!("Zen (container {c})"),
-                        format!("firefox:{}::{c}", profile.to_string_lossy()),
-                    ));
-                }
-                return Ok(specs);
-            }
-        }
-
-        return Err(anyhow!(
-            "Aucun profil Zen Browser contenant cookies.sqlite n'a été trouvé. Vérifiez que Zen Browser a déjà été lancé ou importez un fichier cookies.txt."
-        ));
+        return Ok(specs);
     }
 
     if browser.eq_ignore_ascii_case("firefox") {
-        let mut specs = vec![("Firefox (défaut)".to_string(), "firefox".to_string())];
+        let mut specs = Vec::new();
         if let Some(profile) = find_default_firefox_profile() {
+            specs.push((
+                "Firefox (Par défaut)".to_string(),
+                format!("firefox:{}::none", profile.to_string_lossy()),
+            ));
             for c in list_firefox_containers(&profile) {
                 specs.push((
-                    format!("Firefox (container {c})"),
+                    format!("Firefox ({c})"),
                     format!("firefox:{}::{c}", profile.to_string_lossy()),
                 ));
             }
+        } else {
+            specs.push(("Firefox (Par défaut)".to_string(), "firefox::none".to_string()));
         }
         return Ok(specs);
     }
@@ -463,6 +506,11 @@ pub async fn extract_cookies_from_browser(
     let _ = fs::remove_file(&tmp_path);
     if let Some(msg) = last_err {
         let lower = msg.to_lowercase();
+        if lower.contains("could not copy chrome cookie database") {
+            return Err(anyhow!(
+                "{browser} verrouille sa base de cookies tant qu'il est ouvert sur Windows (et utilise le chiffrement App-Bound). Utilisez Zen (Par défaut) sans fermer votre navigateur, ou importez un fichier cookies.txt."
+            ));
+        }
         if lower.contains("dpapi")
             || lower.contains("app-bound")
             || lower.contains("decrypt")
@@ -814,5 +862,21 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, "UC_x5XG1OV2P6uZZ5FSM9Ttw");
         assert_eq!(out[0].1, "Google for Developers");
+    }
+
+    #[test]
+    fn resolves_explicit_zen_default_and_container_specs() {
+        if find_zen_profile().is_some() {
+            let def_specs = resolve_browser_specs("zen::none").unwrap();
+            assert_eq!(def_specs.len(), 1);
+            assert!(def_specs[0].1.ends_with("::none"));
+
+            let work_specs = resolve_browser_specs("zen::work").unwrap();
+            assert_eq!(work_specs.len(), 1);
+            assert!(work_specs[0].1.ends_with("::work"));
+
+            let all_specs = resolve_browser_specs("zen").unwrap();
+            assert!(all_specs[0].1.ends_with("::none"));
+        }
     }
 }
