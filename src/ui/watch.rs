@@ -73,40 +73,35 @@ pub fn show_watch_page(
     let total_w = ui.available_width();
     let use_side_column = !watch.theater_mode && total_w >= 980.0;
 
-    if use_side_column {
-        let side_w = 340.0;
-        let main_w = (total_w - side_w - 20.0).max(480.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 20.0;
-            ui.allocate_ui_with_layout(
-                Vec2::new(main_w, ui.available_height()),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.set_width(main_w);
-                    let player_h = (main_w * 9.0 / 16.0).clamp(270.0, 620.0);
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(main_w, player_h), egui::Sense::hover());
-                    render_player_surface(
-                        ui, rect, watch, player, snapshot, thumbnails, storage, actions,
-                    );
-                    ui.add_space(12.0);
-                    render_video_info(ui, watch, thumbnails, storage, actions);
-                },
-            );
+    egui::ScrollArea::vertical()
+        .id_salt("watch_page_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if use_side_column {
+                let side_w = 340.0;
+                let main_w = (ui.available_width() - side_w - 28.0).max(480.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 20.0;
+                    ui.vertical(|ui| {
+                        ui.set_width(main_w);
+                        let player_h = (main_w * 9.0 / 16.0).clamp(270.0, 620.0);
+                        let (rect, _) = ui
+                            .allocate_exact_size(Vec2::new(main_w, player_h), egui::Sense::hover());
+                        render_player_surface(
+                            ui, rect, watch, player, snapshot, thumbnails, storage, actions,
+                        );
+                        ui.add_space(12.0);
+                        render_video_info(ui, watch, thumbnails, storage, actions);
+                        ui.add_space(24.0);
+                    });
 
-            ui.allocate_ui_with_layout(
-                Vec2::new(side_w, ui.available_height()),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.set_width(side_w);
-                    render_related_column(ui, watch, thumbnails, storage, actions);
-                },
-            );
-        });
-    } else {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(side_w);
+                        render_related_column(ui, watch, thumbnails, storage, actions);
+                        ui.add_space(24.0);
+                    });
+                });
+            } else {
                 let w = ui.available_width();
                 let max_h = if watch.theater_mode { 620.0 } else { 520.0 };
                 let player_h = (w * 9.0 / 16.0).clamp(260.0, max_h);
@@ -120,8 +115,9 @@ pub fn show_watch_page(
                 ui.separator();
                 ui.add_space(10.0);
                 render_related_column(ui, watch, thumbnails, storage, actions);
-            });
-    }
+                ui.add_space(24.0);
+            }
+        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -183,7 +179,9 @@ fn render_player_surface(
         }
     } else {
         ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
-        player.paint_video(ui, rect);
+        if ui.clip_rect().intersects(rect) {
+            player.paint_video(ui, rect);
+        }
     }
 
     // Barre overlay inférieure (calculée avant le test de visibilité / clic)
@@ -867,16 +865,11 @@ fn render_related_column(
         return;
     }
 
-    egui::ScrollArea::vertical()
-        .id_salt("related_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for item in related {
-                let prog = storage.get_progress_fraction(&item.id);
-                show_compact_video_row(ui, item, thumbnails, prog, actions);
-                ui.add_space(8.0);
-            }
-        });
+    for item in related {
+        let prog = storage.get_progress_fraction(&item.id);
+        show_compact_video_row(ui, item, thumbnails, prog, actions);
+        ui.add_space(8.0);
+    }
 }
 
 /// Mini-lecteur flottant en bas à droite lorsqu'on navigue hors de la page de lecture.
