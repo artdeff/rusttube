@@ -1,0 +1,40 @@
+[package]
+name = "rusttube"
+version = "0.1.0"
+edition = "2021"
+description = "Client YouTube natif, léger et rapide en Rust (egui + libmpv + yt-dlp + SponsorBlock)"
+license = "MIT"
+repository = "https://github.com/artdeff/rusttube"
+
+[dependencies]
+eframe = "0.31"
+tokio = { version = "1", features = ["rt-multi-thread", "process", "sync", "time", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "gzip"] }
+rustls-native-certs = "0.8"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+quick-xml = "0.37"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+libloading = "0.8"
+directories = "6"
+chrono = { version = "0.4", features = ["serde"] }
+rfd = "0.15"
+urlencoding = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Graphics_OpenGL",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_Foundation",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

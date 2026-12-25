@@ -1,0 +1,10 @@
+/target
+/libs/*.dll
+/libs/*.so*
+/libs/*.dylib
+/data
+*.7z
+*.log
+*.pdb
+.DS_Store
+Thumbs.db
