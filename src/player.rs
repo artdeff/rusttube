@@ -682,3 +682,95 @@ pub fn self_test_libmpv(custom_path: Option<&str>) -> Result<String> {
     }
     Ok(format!("API v{api_ver} ({})", lib.loaded_path))
 }
+
+/// Test réel de chargement d'un flux vidéo (+ audio séparé) dans libmpv (pour `--self-test`).
+pub fn self_test_mpv_stream(video_url: &str, audio_url: Option<&str>) -> Result<String> {
+    use std::time::{Duration, Instant};
+
+    let lib = MpvLib::load(None)?;
+    let handle = unsafe { (lib.create)() };
+    if handle.is_null() {
+        return Err(anyhow!("mpv_create() a retourné NULL"));
+    }
+
+    let _ = lib.set_opt(handle, "vo", "null");
+    let _ = lib.set_opt(handle, "ao", "null");
+    let _ = lib.set_opt(handle, "ytdl", "no");
+    let _ = lib.set_opt(handle, "terminal", "no");
+    if let Some(ca_path) = crate::certs::ensure_system_ca_bundle() {
+        let _ = lib.set_opt(handle, "tls-ca-file", &ca_path.to_string_lossy());
+    }
+
+    let ret = unsafe { (lib.initialize)(handle) };
+    if ret < 0 {
+        let msg = lib.err_str(ret);
+        unsafe { (lib.terminate_destroy)(handle) };
+        return Err(anyhow!("mpv_initialize(): {msg}"));
+    }
+
+    let res = (|| -> Result<String> {
+        lib.command_strings_async(handle, &["loadfile", video_url, "replace"])?;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut loaded = false;
+        while Instant::now() < deadline {
+            let ev_ptr = unsafe { (lib.wait_event)(handle, 0.1) };
+            if ev_ptr.is_null() {
+                continue;
+            }
+            let ev = unsafe { &*ev_ptr };
+            if ev.event_id == MPV_EVENT_FILE_LOADED {
+                loaded = true;
+                break;
+            } else if ev.event_id == MPV_EVENT_END_FILE && !ev.data.is_null() {
+                let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
+                if end.reason == MPV_END_FILE_REASON_ERROR {
+                    return Err(anyhow!("erreur mpv : {}", lib.err_str(end.error)));
+                }
+            }
+        }
+        if !loaded {
+            return Err(anyhow!("timeout en attendant MPV_EVENT_FILE_LOADED"));
+        }
+
+        if let Some(a_url) = audio_url {
+            lib.command_strings_async(handle, &["audio-add", a_url, "select"])?;
+            let a_deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < a_deadline {
+                let ev_ptr = unsafe { (lib.wait_event)(handle, 0.1) };
+                if !ev_ptr.is_null() {
+                    let ev = unsafe { &*ev_ptr };
+                    if ev.event_id == MPV_EVENT_END_FILE && !ev.data.is_null() {
+                        let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
+                        if end.reason == MPV_END_FILE_REASON_ERROR {
+                            return Err(anyhow!("erreur audio-add mpv : {}", lib.err_str(end.error)));
+                        }
+                    }
+                }
+                if lib.get_prop_string(handle, "audio-codec-name").is_some()
+                    || lib.get_prop_string(handle, "audio-codec").is_some()
+                {
+                    break;
+                }
+            }
+        }
+
+        let dur = lib.get_prop_double(handle, "duration").unwrap_or(0.0);
+        let vcodec = lib
+            .get_prop_string(handle, "video-codec")
+            .unwrap_or_else(|| "aucune".to_string());
+        let acodec = lib
+            .get_prop_string(handle, "audio-codec-name")
+            .or_else(|| lib.get_prop_string(handle, "audio-codec"))
+            .unwrap_or_else(|| "aucune".to_string());
+        let tracks = lib
+            .get_prop_string(handle, "track-list/count")
+            .unwrap_or_else(|| "?".to_string());
+        Ok(format!(
+            "chargé OK (durée {:.0}s, pistes={tracks}, v={vcodec}, a={acodec})",
+            dur
+        ))
+    })();
+
+    unsafe { (lib.terminate_destroy)(handle) };
+    res
+}

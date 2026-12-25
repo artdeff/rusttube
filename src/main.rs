@@ -120,6 +120,16 @@ fn run_self_test() -> i32 {
                         stream.title,
                         stream.audio_url.is_some()
                     );
+                    match player::self_test_mpv_stream(
+                        &stream.video_url,
+                        stream.audio_url.as_deref(),
+                    ) {
+                        Ok(info) => println!("[OK] Lecture libmpv : {info}"),
+                        Err(e) => {
+                            println!("[FAIL] Lecture libmpv : {e}");
+                            ok = false;
+                        }
+                    }
                 }
                 Err(e) => {
                     println!("[FAIL] Résolution flux yt-dlp : {e}");

@@ -464,41 +464,7 @@ pub async fn resolve_stream(
         .ok_or_else(|| anyhow!("Réponse JSON vide de yt-dlp"))?;
     let val: Value = serde_json::from_str(json_line)?;
 
-    let (video_url, audio_url) =
-        if let Some(req) = val.get("requested_formats").and_then(|v| v.as_array()) {
-            let v_url = req
-                .iter()
-                .find(|f| f.get("vcodec").and_then(|c| c.as_str()).unwrap_or("none") != "none")
-                .and_then(|f| f.get("url").and_then(|u| u.as_str()))
-                .map(str::to_string);
-            let a_url = req
-                .iter()
-                .find(|f| {
-                    f.get("acodec").and_then(|c| c.as_str()).unwrap_or("none") != "none"
-                        && f.get("vcodec").and_then(|c| c.as_str()).unwrap_or("none") == "none"
-                })
-                .and_then(|f| f.get("url").and_then(|u| u.as_str()))
-                .map(str::to_string);
-
-            match v_url {
-                Some(v) => (v, a_url),
-                None => {
-                    let first = req
-                        .first()
-                        .and_then(|f| f.get("url").and_then(|u| u.as_str()))
-                        .map(str::to_string)
-                        .ok_or_else(|| anyhow!("Aucun flux trouvé dans requested_formats"))?;
-                    (first, None)
-                }
-            }
-        } else {
-            let direct = val
-                .get("url")
-                .and_then(|u| u.as_str())
-                .map(str::to_string)
-                .ok_or_else(|| anyhow!("Aucune URL de flux trouvée par yt-dlp"))?;
-            (direct, None)
-        };
+    let (video_url, audio_url) = extract_stream_urls(&val)?;
 
     let title = val
         .get("title")
@@ -545,6 +511,42 @@ pub async fn resolve_stream(
         thumbnail_url,
         audio_only: quality.is_audio_only(),
     })
+}
+
+fn extract_stream_urls(val: &Value) -> Result<(String, Option<String>)> {
+    if let Some(req) = val.get("requested_formats").and_then(|v| v.as_array()) {
+        let v_url = req
+            .iter()
+            .find(|f| f.get("vcodec").and_then(|c| c.as_str()).unwrap_or("none") != "none")
+            .and_then(|f| f.get("url").and_then(|u| u.as_str()))
+            .map(str::to_string);
+        // Les formats audio HLS m3u8_native (ex. fmt=234/233) ont souvent acodec=null/vide
+        let a_url = req
+            .iter()
+            .find(|f| f.get("vcodec").and_then(|c| c.as_str()).unwrap_or("none") == "none")
+            .and_then(|f| f.get("url").and_then(|u| u.as_str()))
+            .map(str::to_string)
+            .filter(|u| Some(u.as_str()) != v_url.as_deref());
+
+        match v_url {
+            Some(v) => Ok((v, a_url)),
+            None => {
+                let first = req
+                    .first()
+                    .and_then(|f| f.get("url").and_then(|u| u.as_str()))
+                    .map(str::to_string)
+                    .ok_or_else(|| anyhow!("Aucun flux trouvé dans requested_formats"))?;
+                Ok((first, None))
+            }
+        }
+    } else {
+        let direct = val
+            .get("url")
+            .and_then(|u| u.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("Aucune URL de flux trouvée par yt-dlp"))?;
+        Ok((direct, None))
+    }
 }
 
 fn format_upload_date(raw: &str) -> String {
@@ -1383,6 +1385,29 @@ mod tests {
             extract_continuation_token(&json).as_deref(),
             Some("NEXT_PAGE_TOKEN_123")
         );
+    }
+
+    #[test]
+    fn extracts_m3u8_audio_with_null_acodec() {
+        let json: Value = serde_json::json!({
+            "requested_formats": [
+                {
+                    "format_id": "616",
+                    "vcodec": "vp09.00.40.08",
+                    "acodec": "none",
+                    "url": "https://example.com/video.m3u8"
+                },
+                {
+                    "format_id": "234",
+                    "vcodec": "none",
+                    "acodec": null,
+                    "url": "https://example.com/audio.m3u8"
+                }
+            ]
+        });
+        let (v, a) = extract_stream_urls(&json).unwrap();
+        assert_eq!(v, "https://example.com/video.m3u8");
+        assert_eq!(a.as_deref(), Some("https://example.com/audio.m3u8"));
     }
 
     #[test]
