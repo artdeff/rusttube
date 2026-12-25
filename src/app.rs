@@ -1130,6 +1130,7 @@ impl RustTubeApp {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     for (id, label) in [
+                        ("zen", "Zen Browser"),
                         ("firefox", "Firefox"),
                         ("edge", "Edge"),
                         ("chrome", "Chrome"),

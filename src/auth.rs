@@ -159,11 +159,86 @@ pub fn parse_netscape_cookies(content: &str) -> Option<(String, String)> {
     Some((pairs.join("; "), chosen_sapisid))
 }
 
+pub fn find_zen_profile_in_dir(profiles_dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(profiles_dir).ok()?;
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let cookies_db = path.join("cookies.sqlite");
+        let Ok(meta) = fs::metadata(&cookies_db) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        if best
+            .as_ref()
+            .map(|(best_t, _)| modified > *best_t)
+            .unwrap_or(true)
+        {
+            best = Some((modified, path));
+        }
+    }
+
+    best.map(|(_, p)| p)
+}
+
+fn resolve_browser_spec(browser: &str) -> Result<String> {
+    if browser.eq_ignore_ascii_case("zen") {
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                let base = PathBuf::from(appdata);
+                search_dirs.push(base.join("zen").join("Profiles"));
+                search_dirs.push(base.join("Zen Browser").join("Profiles"));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(home) = std::env::var_os("HOME") {
+                let base = PathBuf::from(home);
+                search_dirs.push(base.join(".zen"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(home) = std::env::var_os("HOME") {
+                let base = PathBuf::from(home);
+                search_dirs.push(
+                    base.join("Library")
+                        .join("Application Support")
+                        .join("zen")
+                        .join("Profiles"),
+                );
+            }
+        }
+
+        for dir in &search_dirs {
+            if let Some(profile) = find_zen_profile_in_dir(dir) {
+                return Ok(format!("firefox:{}", profile.to_string_lossy()));
+            }
+        }
+
+        return Err(anyhow!(
+            "Aucun profil Zen Browser contenant cookies.sqlite n'a été trouvé. Vérifiez que Zen Browser a déjà été lancé ou importez un fichier cookies.txt."
+        ));
+    }
+
+    Ok(browser.to_string())
+}
+
 pub async fn extract_cookies_from_browser(
     ytdlp_path: &str,
     browser: &str,
     target_cookies_path: &Path,
 ) -> Result<()> {
+    let browser_spec = resolve_browser_spec(browser)?;
     let bin = if ytdlp_path.trim().is_empty() {
         "yt-dlp"
     } else {
@@ -178,7 +253,7 @@ pub async fn extract_cookies_from_browser(
     cmd.args(["--compat-options", "no-certifi"]);
     cmd.args([
         "--cookies-from-browser",
-        browser,
+        &browser_spec,
         "--cookies",
         &target_cookies_path.to_string_lossy(),
         "--skip-download",
@@ -205,9 +280,14 @@ pub async fn extract_cookies_from_browser(
             .last()
             .unwrap_or("Erreur inconnue");
         let lower = msg.to_lowercase();
-        if lower.contains("dpapi") || lower.contains("app-bound") || lower.contains("decrypt") || lower.contains("database") || lower.contains("copy") {
+        if lower.contains("dpapi")
+            || lower.contains("app-bound")
+            || lower.contains("decrypt")
+            || lower.contains("database")
+            || lower.contains("copy")
+        {
             return Err(anyhow!(
-                "Impossible de lire les cookies de {browser} ({msg}). Fermez {browser} ou essayez Firefox / l'import d'un fichier cookies.txt."
+                "Impossible de lire les cookies de {browser} ({msg}). Fermez {browser} ou importez un fichier cookies.txt."
             ));
         }
         return Err(anyhow!("Échec extraction cookies ({browser}) : {msg}"));
@@ -390,5 +470,27 @@ mod tests {
         let hex_part = auth.split('_').nth(1).unwrap();
         assert_eq!(hex_part.len(), 40);
         assert!(hex_part.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn finds_latest_zen_profile_with_cookies_sqlite() {
+        let base = std::env::temp_dir().join(format!(
+            "rusttube_zen_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let empty_prof = base.join("empty.Default Profile");
+        let active_prof = base.join("active.Default (release)");
+        fs::create_dir_all(&empty_prof).unwrap();
+        fs::create_dir_all(&active_prof).unwrap();
+        fs::write(empty_prof.join("cookies.sqlite"), b"").unwrap();
+        fs::write(active_prof.join("cookies.sqlite"), b"SQLite format 3\0test").unwrap();
+
+        let found = find_zen_profile_in_dir(&base);
+        assert_eq!(found, Some(active_prof));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
